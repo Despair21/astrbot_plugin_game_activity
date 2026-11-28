@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
@@ -14,10 +16,12 @@ from game_activity.reminders import (
     parse_remind_days,
     parse_remind_time,
 )
+from game_activity.service import GameActivityService
 from game_activity.store import Store
 
 LOGGER = logging.getLogger("test_reminders")
 TZ = timezone(timedelta(hours=8))
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 
 def now_dt() -> datetime:
@@ -617,3 +621,188 @@ def test_disabled_reminders_do_nothing(data_root) -> None:
     assert stats == {"created": 0, "sent": 0, "skipped": 0, "failed": 0, "pending": 0}
     assert sender.calls == []
     assert jobs_of(store) == {}
+
+
+# -- per-game split delivery ----------------------------------------------
+
+
+def make_split_activities() -> list[dict]:
+    """Return two due activities from different games (starrail ends first)."""
+    return [
+        make_activity(
+            key="starrail#a1",
+            game_id="starrail",
+            source_id="starrail",
+            raw_id="a1",
+            name="星穹活动",
+            end_iso="2026-11-20T03:59:59+08:00",
+        ),
+        make_activity(
+            key="genshin#b1",
+            game_id="genshin",
+            source_id="genshin",
+            raw_id="b1",
+            name="原神活动",
+            end_iso="2026-11-20T23:59:59+08:00",
+        ),
+    ]
+
+
+def test_split_messages_send_one_message_per_game(data_root) -> None:
+    engine, store = make_engine(data_root)
+    sender = Sender()
+    stats = tick(
+        engine,
+        make_split_activities(),
+        {"starrail": ["umo_a"], "genshin": ["umo_a"]},
+        config=make_config(per_game_messages=True),
+        sender=sender,
+    )
+    assert stats["sent"] == 2
+    assert [umo for umo, _ in sender.calls] == ["umo_a", "umo_a"]
+    first, second = sender.calls[0][1], sender.calls[1][1]
+    assert "【崩坏：星穹铁道】" in first
+    assert "【原神】" not in first
+    assert "【原神】" in second
+    assert "【崩坏：星穹铁道】" not in second
+    jobs = jobs_of(store)
+    assert set(jobs) == {"starrail#a1#1", "genshin#b1#1"}
+    for job in jobs.values():
+        assert job["status"] == "sent"
+        assert job["targets"]["umo_a"]["status"] == "sent"
+
+
+def test_split_message_failure_is_isolated_per_game(data_root) -> None:
+    engine, store = make_engine(data_root)
+    calls: list[tuple[str, str]] = []
+
+    async def sender(umo: str, text: str) -> bool:
+        calls.append((umo, text))
+        return "【原神】" not in text
+
+    stats = tick(
+        engine,
+        make_split_activities(),
+        {"starrail": ["umo_a"], "genshin": ["umo_a"]},
+        config=make_config(per_game_messages=True),
+        sender=sender,
+    )
+    assert [umo for umo, _ in calls] == ["umo_a", "umo_a"]
+    assert stats["sent"] == 1
+    assert stats["failed"] == 1
+    jobs = jobs_of(store)
+    assert jobs["starrail#a1#1"]["targets"]["umo_a"]["status"] == "sent"
+    genshin_job = jobs["genshin#b1#1"]
+    assert genshin_job["targets"]["umo_a"]["status"] == "failed"
+    assert genshin_job["targets"]["umo_a"]["last_error"] == "platform_not_found"
+    assert genshin_job["status"] == "failed"
+
+
+def test_merged_message_when_split_disabled(data_root) -> None:
+    engine, _store = make_engine(data_root)
+    sender = Sender()
+    stats = tick(
+        engine,
+        make_split_activities(),
+        {"starrail": ["umo_a"], "genshin": ["umo_a"]},
+        config=make_config(per_game_messages=False),
+        sender=sender,
+    )
+    assert len(sender.calls) == 1
+    text = sender.calls[0][1]
+    assert "【崩坏：星穹铁道】" in text
+    assert "【原神】" in text
+    assert stats["sent"] == 2
+
+
+def test_split_messages_consume_one_session_send_quota(data_root) -> None:
+    engine, store = make_engine(data_root)
+    subscriptions = {"starrail": ["umo_a", "umo_b"], "genshin": ["umo_a", "umo_b"]}
+    config = make_config(per_game_messages=True, max_sends_per_tick=1)
+    sender = Sender()
+    stats = tick(
+        engine,
+        make_split_activities(),
+        subscriptions,
+        config=config,
+        sender=sender,
+    )
+    # One session with two per-game messages still consumes one send.
+    assert [umo for umo, _ in sender.calls] == ["umo_a", "umo_a"]
+    assert stats["sent"] == 2
+    for job in jobs_of(store).values():
+        assert job["targets"]["umo_b"]["status"] == "pending"
+
+    sender2 = Sender()
+    stats2 = tick(
+        engine,
+        make_split_activities(),
+        subscriptions,
+        config=config,
+        sender=sender2,
+        now=NOW + 60,
+    )
+    assert [umo for umo, _ in sender2.calls] == ["umo_b", "umo_b"]
+    assert stats2["sent"] == 2
+
+
+class RecordingEngine:
+    """Capture the tick config without touching the reminder state."""
+
+    def __init__(self) -> None:
+        self.config: dict = {}
+
+    async def tick(
+        self,
+        *,
+        now,
+        activities,
+        subscriptions,
+        config,
+        send_message,
+        timezones=None,
+    ) -> dict:
+        self.config = config
+        return {"created": 0, "sent": 0, "skipped": 0, "failed": 0, "pending": 0}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_run_reminder_tick_forwards_per_game_messages(data_root, enabled: bool) -> None:
+    service = GameActivityService(
+        config={},
+        data_root=data_root / "plugin_data",
+        logger=LOGGER,
+        clock=lambda: NOW,
+    )
+    service.settings = {**service.settings, "output": {"per_game_messages": enabled}}
+    engine = RecordingEngine()
+    service.reminder_engine = engine
+    stats = asyncio.run(service.run_reminder_tick())
+    assert stats["sent"] == 0
+    assert engine.config["per_game_messages"] is enabled
+
+
+def test_message_output_labels_cover_commands_and_reminders() -> None:
+    admin = (PLUGIN_ROOT / "views" / "activity" / "admin.js").read_text(encoding="utf-8")
+    zh = json.loads(
+        (PLUGIN_ROOT / ".astrbot-plugin" / "i18n" / "zh-CN.json").read_text(
+            encoding="utf-8",
+        ),
+    )["views"]["activity"]["manage"]["output"]
+    en = json.loads(
+        (PLUGIN_ROOT / ".astrbot-plugin" / "i18n" / "en-US.json").read_text(
+            encoding="utf-8",
+        ),
+    )["views"]["activity"]["manage"]["output"]
+
+    assert "指令输出" not in admin
+    assert "消息输出" in admin
+    assert "结束提醒" in admin
+    assert "manage.output.perGame" in admin
+    assert "value: { per_game_messages: toggle.checked }" in admin
+    assert zh["title"] == "消息输出"
+    assert en["title"] == "Message output"
+    assert "提醒" in zh["hint"]
+    assert "reminder" in en["hint"].lower()
+    assert "提醒" in zh["perGameHint"]
+    assert "reminder" in en["perGameHint"].lower()

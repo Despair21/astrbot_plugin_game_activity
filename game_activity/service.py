@@ -283,7 +283,7 @@ class GameActivityService:
 
     @property
     def per_game_messages(self) -> bool:
-        """Return whether command output must be split per subscribed game."""
+        """Return whether command output and reminders split per game."""
         output = self.settings.get("output")
         return _as_bool(
             output.get("per_game_messages") if isinstance(output, dict) else None,
@@ -986,6 +986,7 @@ class GameActivityService:
             "remind_time": self.config["remind_time"],
             "max_grace_hours": self.config["max_grace_hours"],
             "max_sends_per_tick": self.config["max_sends_per_tick"],
+            "per_game_messages": self.per_game_messages,
         }
         stats = await self.reminder_engine.tick(
             now=now,

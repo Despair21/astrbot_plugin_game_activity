@@ -414,12 +414,12 @@
           "invalidMaxSends": "Max sessions per tick must be an integer between 1 and 20."
         },
         "output": {
-          "title": "Command output",
-          "hint": "Control how /activity command output is grouped.",
+          "title": "Message output",
+          "hint": "Control how /activity command output and end reminders are grouped.",
           "perGame": "Send one message per game",
-          "perGameHint": "When enabled each subscribed game gets its own message; otherwise output is merged into one bubble.",
-          "save": "Save output settings",
-          "saved": "Command output settings saved"
+          "perGameHint": "When enabled, both /activity command output and end reminders send one message per game; otherwise they are merged into one bubble.",
+          "save": "Save message output settings",
+          "saved": "Message output settings saved"
         },
         "errors": {
           "invalid_parameter": "Invalid request parameters.",

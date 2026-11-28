@@ -211,7 +211,9 @@ class ReminderEngine:
             now: Current epoch seconds (injected for deterministic tests).
             activities: All persisted activities across games.
             subscriptions: ``game_id -> [umo]`` from the subscription store.
-            config: Reminder settings (``remind_days`` is already parsed).
+            config: Reminder settings (``remind_days`` is already parsed);
+                ``per_game_messages`` selects one message per game instead of
+                one merged message per session.
             send_message: Async callable ``(umo, text) -> bool``.
             timezones: Optional ``source_id -> IANA timezone`` mapping.
 
@@ -246,6 +248,7 @@ class ReminderEngine:
             int(config.get("max_sends_per_tick", 5)),
             send_message,
             stats,
+            per_game_messages=bool(config.get("per_game_messages", False)),
         )
         for job in items.values():
             job["status"] = derive_job_status(job)
@@ -399,7 +402,24 @@ class ReminderEngine:
         max_sends: int,
         send_message: SENDERS,
         stats: dict[str, int],
+        *,
+        per_game_messages: bool = False,
     ) -> None:
+        """Deliver every due target once, optionally split per game.
+
+        Args:
+            items: Reminder jobs from the persisted state.
+            by_key: ``activity_key -> merged activity`` lookup.
+            now: Current epoch seconds.
+            grace_seconds: Late-delivery window; older targets are skipped.
+            max_sends: Maximum number of sessions contacted in this tick.
+            send_message: Async callable ``(umo, text) -> bool``.
+            stats: Tick counters updated in place.
+            per_game_messages: When true, deliver one message per game and
+                session, ordered by the earliest activity end in each group;
+                failures stay isolated to the failing game. When false, send
+                one merged message per session as before.
+        """
         due: dict[str, list[dict[str, Any]]] = {}
         for job in items.values():
             if job.get("status") != "pending":
@@ -424,39 +444,88 @@ class ReminderEngine:
 
         sends_used = 0
         for umo in sorted(due):
-            jobs = due[umo]
             if sends_used >= max_sends:
                 break
+            # One session is one send against the per-tick limit even when its
+            # output is split into several per-game messages.
             sends_used += 1
-            text = self._format_batch(jobs, by_key)
-            try:
-                delivered = await send_message(umo, text)
-            except ValueError as exc:
-                self._apply_failure(jobs, umo, now, "invalid_session", permanent=True)
-                stats["failed"] += 1
-                self.logger.warning("Reminder target invalid: %s", type(exc).__name__)
-            except Exception as exc:  # noqa: BLE001 - classify all sender failures
-                self._apply_failure(jobs, umo, now, str(exc)[:300], permanent=False)
-                stats["failed"] += 1
+            jobs = due[umo]
+            batches: list[tuple[list[dict[str, Any]], str]] = []
+            if per_game_messages:
+                by_game: dict[str, list[dict[str, Any]]] = {}
+                for job in jobs:
+                    activity = by_key.get(str(job.get("activity_key") or ""))
+                    game_id = str(
+                        job.get("game_id")
+                        or (activity.get("game_id") if activity else "")
+                        or "",
+                    )
+                    by_game.setdefault(game_id, []).append(job)
+                ordered_games = sorted(
+                    by_game.items(),
+                    key=lambda item: (
+                        min(
+                            int(
+                                (
+                                    by_key.get(str(job.get("activity_key") or "")) or {}
+                                ).get("end_epoch")
+                                or 0,
+                            )
+                            for job in item[1]
+                        ),
+                        item[0],
+                    ),
+                )
+                for _game_id, game_jobs in ordered_games:
+                    text = self._format_batch(game_jobs, by_key)
+                    if text:
+                        batches.append((game_jobs, text))
             else:
-                if delivered:
-                    for job in jobs:
-                        target = job["targets"].get(umo)
-                        if target is not None:
-                            target["status"] = "sent"
-                            target["sent_at"] = now
-                            target["next_attempt_at"] = 0
-                            target["last_error"] = ""
-                            stats["sent"] += 1
-                else:
+                batches.append((jobs, self._format_batch(jobs, by_key)))
+            for batch_jobs, text in batches:
+                try:
+                    delivered = await send_message(umo, text)
+                except ValueError as exc:
                     self._apply_failure(
-                        jobs,
+                        batch_jobs,
                         umo,
                         now,
-                        "platform_not_found",
+                        "invalid_session",
                         permanent=True,
                     )
                     stats["failed"] += 1
+                    self.logger.warning(
+                        "Reminder target invalid: %s",
+                        type(exc).__name__,
+                    )
+                except Exception as exc:  # noqa: BLE001 - classify all sender failures
+                    self._apply_failure(
+                        batch_jobs,
+                        umo,
+                        now,
+                        str(exc)[:300],
+                        permanent=False,
+                    )
+                    stats["failed"] += 1
+                else:
+                    if delivered:
+                        for job in batch_jobs:
+                            target = job["targets"].get(umo)
+                            if target is not None:
+                                target["status"] = "sent"
+                                target["sent_at"] = now
+                                target["next_attempt_at"] = 0
+                                target["last_error"] = ""
+                                stats["sent"] += 1
+                    else:
+                        self._apply_failure(
+                            batch_jobs,
+                            umo,
+                            now,
+                            "platform_not_found",
+                            permanent=True,
+                        )
+                        stats["failed"] += 1
 
     @staticmethod
     def _apply_failure(

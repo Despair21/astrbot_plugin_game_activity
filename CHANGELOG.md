@@ -27,7 +27,7 @@ All notable changes to this plugin are documented here. The format follows
   the dashboard overview payload.
 - Dashboard **管理** tab (admin-only): per-session subscription rules, game
   aliases with tag editing, built-in/custom activity source editing, reminder
-  settings and the per-game command output switch.
+  settings and the per-game message output switch.
 - Eight admin Web APIs under `/admin/*` (bootstrap, subscription add/remove/
   clear, alias add/update/delete, settings save), all guarded by the dashboard
   session.
@@ -69,6 +69,16 @@ All notable changes to this plugin are documented here. The format follows
   the `legacy_subscriptions_migrated` metadata key records the migration.
 - Removed the `/活动订阅` and `/活动取消订阅` chat commands; subscriptions are
   managed only by administrators in the dashboard management tab.
+
+### Fixed
+
+- `output.per_game_messages` now also applies to end-of-activity reminders:
+  when enabled each subscribed game is delivered as its own message per
+  session, ordered by the earliest activity end in the group, with failures
+  isolated to the failing game; `max_sends_per_tick` still counts sessions
+  (one session with several per-game messages consumes one send). Previously
+  the switch only affected `/活动列表` and `/活动今日`, and reminders were
+  always merged into one message per session.
 
 ## [0.1.0] - 2026-11-17
 

@@ -1,5 +1,5 @@
 /* Manage tab for the game activity view: subscriptions, aliases, sources,
- * reminder settings and command output. ES module, no dependencies.
+ * reminder settings and message output. ES module, no dependencies.
  * Every dynamic string is written with textContent (via the `el` helper). */
 
 const UMO_MAX = 255;
@@ -659,7 +659,7 @@ export function createAdminPanel(ctx) {
     );
   }
 
-  /* -- command output ---------------------------------------------------- */
+  /* -- message output ---------------------------------------------------- */
 
   function renderOutputSettings() {
     const output = state.data.settings.output;
@@ -668,13 +668,13 @@ export function createAdminPanel(ctx) {
     toggle.checked = output.perGameMessages;
     form.append(el("label", { className: "c-admin-check", htmlFor: "admin-output-pergame" }, toggle,
       el("span", { text: t("manage.output.perGame", "按游戏分条发送") }),
-      el("span", { className: "c-admin__muted", text: t("manage.output.perGameHint", "开启后每个订阅游戏单独一条消息；关闭时合并为一个气泡。") })));
+      el("span", { className: "c-admin__muted", text: t("manage.output.perGameHint", "开启后 /活动 指令与结束提醒均按游戏分条发送；关闭时合并为一个气泡。") })));
     const error = errorLine(state.outputError);
-    const save = actionButton(t("manage.output.save", "保存输出设置"), { dataset: { adminOutputSave: "1" } }, true);
+    const save = actionButton(t("manage.output.save", "保存消息输出设置"), { dataset: { adminOutputSave: "1" } }, true);
     form.append(error, el("div", { className: "c-admin-form__actions" }, save));
     return section(
-      "manage.output.title", "指令输出",
-      "manage.output.hint", "控制 /活动 指令的合并方式。",
+      "manage.output.title", "消息输出",
+      "manage.output.hint", "控制 /活动 指令与结束提醒的合并方式。",
       null, form,
     );
   }
@@ -862,7 +862,7 @@ export function createAdminPanel(ctx) {
         value: { per_game_messages: toggle.checked },
       });
       state.outputError = "";
-      notify(t("manage.output.saved", "指令输出设置已保存"));
+      notify(t("manage.output.saved", "消息输出设置已保存"));
       await load(true);
     } catch (failure) {
       const message = errorText(errorInfo(failure));
