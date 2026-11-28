@@ -85,6 +85,13 @@ class FakeService:
         self.clear_count = 2
         self.calls: list[tuple] = []
         self.saved_sections: list[tuple[str, object]] = []
+        self.reminder_test_error: Exception | None = None
+        self.reminder_test_result: dict = {
+            "umo": "aiocqhttp:GroupMessage:7",
+            "sent": 2,
+            "games": ["genshin", "starrail"],
+            "per_game": True,
+        }
 
     def health_dto(self) -> dict:
         return {"schema_version": 1, "status": "ok"}
@@ -200,6 +207,12 @@ class FakeService:
         payload = self.admin_bootstrap()
         return payload["settings"]
 
+    async def send_test_reminder(self, umo: str) -> dict:
+        if self.reminder_test_error is not None:
+            raise self.reminder_test_error
+        self.calls.append(("send_test_reminder", umo))
+        return dict(self.reminder_test_result, umo=umo)
+
 
 def fake_json_response(data=None, *, status_code: int = 200, headers=None):
     return FakeResponse(data if isinstance(data, dict) else {}, status_code)
@@ -246,6 +259,7 @@ ADMIN_SUFFIXES = (
     "admin/aliases/update",
     "admin/aliases/delete",
     "admin/settings",
+    "admin/reminders/test",
 )
 PUBLIC_SUFFIXES = (
     "health",
@@ -258,10 +272,10 @@ PUBLIC_SUFFIXES = (
 )
 
 
-def test_registers_seven_prefixed_routes() -> None:
+def test_registers_prefixed_routes() -> None:
     context, _service = make_api()
     routes = {entry[0] for entry in context.routes}
-    assert len(context.routes) == 15
+    assert len(context.routes) == 16
     assert {f"/{PLUGIN}/{suffix}" for suffix in PUBLIC_SUFFIXES} <= routes
     assert {f"/{PLUGIN}/{suffix}" for suffix in ADMIN_SUFFIXES} <= routes
     methods = {entry[0].rsplit("/", 1)[-1]: entry[2] for entry in context.routes}
@@ -758,9 +772,93 @@ def test_admin_success_payloads_always_carry_schema_version() -> None:
             "admin/settings",
             {"section": "output", "value": {"per_game_messages": False}},
         ),
+        ("admin/reminders/test", {"umo": "a:b:c"}),
     ]
     for suffix, body in cases:
         use_request(body=body)
         response = call(context, suffix)
         assert response.status_code == 200, suffix
         assert _admin_body(response)["schema_version"] == 1, suffix
+
+
+# -- reminder test API -----------------------------------------------------
+
+
+def test_admin_reminder_test_success() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "aiocqhttp:GroupMessage:7"})
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["schema_version"] == 1
+    assert payload["umo"] == "aiocqhttp:GroupMessage:7"
+    assert payload["sent"] == 2
+    assert payload["games"] == ["genshin", "starrail"]
+    assert payload["per_game"] is True
+    assert service.calls[-1] == (
+        "send_test_reminder",
+        "aiocqhttp:GroupMessage:7",
+    )
+
+
+def test_admin_reminder_test_markers_and_status_codes() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    cases = {
+        "reminder_test_disabled": 403,
+        "no_subscriptions": 400,
+        "no_activities": 400,
+        "platform_not_found": 400,
+        "test_send_failed:RuntimeError": 400,
+    }
+    for marker, status in cases.items():
+        service.reminder_test_error = ValueError(marker)
+        response = call(context, "admin/reminders/test")
+        assert response.status_code == status, marker
+        payload = _admin_body(response)
+        assert payload["message"].startswith(marker.split(":")[0] + ":"), marker
+        assert payload["data"]["schema_version"] == 1
+
+
+def test_admin_reminder_test_rate_limited() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    service.reminder_test_error = ValueError("test_rate_limited:3")
+    response = call(context, "admin/reminders/test")
+    payload = _admin_body(response)
+    assert response.status_code == 429
+    assert payload["message"].startswith("test_rate_limited:")
+    assert payload["message"].endswith(": 3")
+    assert payload["data"]["retry_after_seconds"] == 3
+    assert payload["data"]["schema_version"] == 1
+
+
+def test_admin_reminder_test_body_validation() -> None:
+    context, _service = make_api()
+    bodies = [
+        {},
+        {"umo": ""},
+        {"umo": "only:two"},
+        {"umo": "bad umo"},
+        {"umo": 1},
+        ["not", "a", "dict"],
+    ]
+    for body in bodies:
+        use_request(body=body)
+        response = call(context, "admin/reminders/test")
+        assert response.status_code == 400, body
+    use_request(body={"umo": "bad"})
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("invalid_umo:")
+
+
+def test_admin_reminder_test_internal_error_is_masked() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    service.reminder_test_error = RuntimeError("secret db path")
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 500
+    payload = _admin_body(response)
+    assert payload["message"] == "internal_error: RuntimeError"
+    assert "secret" not in response.body.decode("utf-8")

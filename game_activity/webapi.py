@@ -82,6 +82,15 @@ _ADMIN_VALUE_MARKERS = frozenset(
     },
 )
 _ADMIN_CONFLICT_MARKERS = frozenset({"alias_reserved", "duplicate_alias"})
+# Reminder-test markers that map to a plain 400 response.
+_REMINDER_TEST_VALUE_MARKERS = frozenset(
+    {
+        "no_activities",
+        "no_subscriptions",
+        "platform_not_found",
+        "test_send_failed",
+    },
+)
 
 
 def _admin_value_error(exc: ValueError):
@@ -108,6 +117,38 @@ def _admin_value_error(exc: ValueError):
 def _invalid_parameter(field: str) -> ValueError:
     """Raise a marker for one malformed request field."""
     return ValueError(f"invalid_parameter:{field}")
+
+
+def _reminder_test_error(exc: ValueError):
+    """Map a reminder-test service marker to its HTTP error response.
+
+    Args:
+        exc: Exception raised by ``GameActivityService.send_test_reminder``.
+
+    Returns:
+        A framework error response: ``reminder_test_disabled`` becomes 403,
+        ``test_rate_limited`` becomes 429 with the remaining seconds,
+        ``no_subscriptions``/``no_activities``/``invalid_umo``/
+        ``platform_not_found``/``test_send_failed`` become 400, and any other
+        marker falls back to the generic admin mapping.
+    """
+    raw = str(exc).strip()
+    base, _, detail = raw.partition(":")
+    base = base.strip()
+    detail = detail.strip()
+    if base == "reminder_test_disabled":
+        return _error(base, detail or "disabled", 403)
+    if base == "test_rate_limited":
+        try:
+            retry_after = max(1, int(detail))
+        except ValueError:
+            retry_after = 1
+        return _error(base, str(retry_after), 429, retry_after_seconds=retry_after)
+    if base == "invalid_parameter" and detail == "umo":
+        return _error("invalid_umo", "umo", 400)
+    if base in _REMINDER_TEST_VALUE_MARKERS:
+        return _error(base, detail or "invalid", 400)
+    return _admin_value_error(exc)
 
 
 def _body_object(body: Any) -> dict[str, Any]:
@@ -578,6 +619,19 @@ def register_web_apis(
         except Exception as exc:  # noqa: BLE001
             return _internal_error(exc)
 
+    async def admin_reminder_test_handler():
+        if not request.username:
+            return _unauthorized()
+        try:
+            body = await _read_body()
+            umo = _require_umo(body)
+            payload = await service.send_test_reminder(umo)
+            return _ok(payload)
+        except ValueError as exc:
+            return _reminder_test_error(exc)
+        except Exception as exc:  # noqa: BLE001
+            return _internal_error(exc)
+
     context.register_web_api(
         f"{base}/health",
         health_handler,
@@ -667,4 +721,10 @@ def register_web_apis(
         admin_settings_handler,
         ["POST"],
         "保存管理设置",
+    )
+    context.register_web_api(
+        f"{base}/admin/reminders/test",
+        admin_reminder_test_handler,
+        ["POST"],
+        "强制推送结束提醒测试",
     )

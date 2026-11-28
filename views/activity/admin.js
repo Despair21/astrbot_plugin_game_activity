@@ -57,6 +57,7 @@ export function createAdminPanel(ctx) {
     busy: false,
     sessionQuery: "",
     selectedUmo: "",
+    reminderTestUmo: "",
     aliasEditing: null,
     aliasDrafts: {},
     aliasErrors: {},
@@ -250,6 +251,7 @@ export function createAdminPanel(ctx) {
         };
       })
       .filter((game) => game.gameId);
+    const featuresRaw = payload.features && typeof payload.features === "object" ? payload.features : {};
     const settingsRaw = payload.settings && typeof payload.settings === "object" ? payload.settings : {};
     const reminderRaw = settingsRaw.reminder && typeof settingsRaw.reminder === "object" ? settingsRaw.reminder : {};
     const outputRaw = settingsRaw.output && typeof settingsRaw.output === "object" ? settingsRaw.output : {};
@@ -261,6 +263,7 @@ export function createAdminPanel(ctx) {
       sessions,
       aliases,
       games,
+      features: { reminderTest: featuresRaw.reminder_test === true },
       settings: {
         sources,
         warnings: (Array.isArray(settingsRaw.source_warnings) ? settingsRaw.source_warnings : []).map(str).filter(Boolean),
@@ -291,6 +294,9 @@ export function createAdminPanel(ctx) {
       state.data = data;
       if (data.sessions.length && !data.sessions.some((session) => session.umo === state.selectedUmo)) {
         state.selectedUmo = data.sessions[0].umo;
+      }
+      if (data.sessions.length && !data.sessions.some((session) => session.umo === state.reminderTestUmo)) {
+        state.reminderTestUmo = data.sessions[0].umo;
       }
       state.error = null;
     } catch (error) {
@@ -331,13 +337,15 @@ export function createAdminPanel(ctx) {
     if (!state.data) { renderState(panel); return; }
     clear(panel);
     panel.setAttribute("aria-busy", "false");
-    panel.append(
+    const sections = [
       renderSessions(),
       renderAliases(),
       renderSources(),
       renderReminderSettings(),
       renderOutputSettings(),
-    );
+      renderReminderTest(),
+    ].filter(Boolean);
+    panel.append(...sections);
     if (state.focusSearch) {
       state.focusSearch = false;
       focusInput(panel.querySelector("[data-admin-session-search]"));
@@ -679,6 +687,49 @@ export function createAdminPanel(ctx) {
     );
   }
 
+  /* -- reminder test ----------------------------------------------------- */
+
+  function renderReminderTest() {
+    // The backend advertises this capability through admin/bootstrap; when it
+    // is absent or false the whole section stays out of the DOM.
+    if (state.data.features.reminderTest !== true) return null;
+    const sessions = state.data.sessions;
+    const form = el("div", { className: "c-admin-form" });
+    const select = el("select", {
+      className: "c-select",
+      id: "admin-reminder-test-umo",
+      "aria-label": t("manage.reminderTest.selectLabel", "测试会话"),
+      dataset: { adminReminderTestSelect: "1" },
+    });
+    if (!sessions.length) {
+      select.append(el("option", { value: "", text: t("manage.reminderTest.empty", "暂无订阅会话"), disabled: true }));
+      select.disabled = true;
+    } else {
+      for (const session of sessions) {
+        select.append(el("option", {
+          value: session.umo,
+          text: fmt("manage.reminderTest.option", { umo: session.umo, count: session.rules.length }, "{umo}（{count} 条规则）"),
+        }));
+      }
+      select.value = sessions.some((session) => session.umo === state.reminderTestUmo)
+        ? state.reminderTestUmo
+        : sessions[0].umo;
+    }
+    const send = actionButton(t("manage.reminderTest.send", "强制推送结束提醒"), { dataset: { adminReminderTestSend: "1" } }, true);
+    send.disabled = !sessions.length;
+    form.append(
+      el("div", { className: "c-field" },
+        el("label", { className: "c-field__label", htmlFor: "admin-reminder-test-umo", text: t("manage.reminderTest.selectLabel", "测试会话") }),
+        select),
+      el("div", { className: "c-admin-form__actions" }, send),
+    );
+    return section(
+      "manage.reminderTest.title", "提醒测试",
+      "manage.reminderTest.hint", "测试消息会直接发送到所选会话，请确认。",
+      null, form,
+    );
+  }
+
   /* -- mutations --------------------------------------------------------- */
 
   async function addSubscriptions(umo, gameIds, button, error) {
@@ -871,6 +922,51 @@ export function createAdminPanel(ctx) {
       notify(message);
     } finally {
       setBusy(button, false);
+    }
+  }
+
+  const REMINDER_TEST_ERROR_KEYS = {
+    reminder_test_disabled: ["manage.reminderTest.errors.disabled", "提醒测试按钮已在插件配置中关闭。"],
+    no_subscriptions: ["manage.reminderTest.errors.noSubscriptions", "该会话没有订阅规则，无法发送测试提醒。"],
+    no_activities: ["manage.reminderTest.errors.noActivities", "该会话订阅的游戏当前没有可提醒的活动。"],
+    platform_not_found: ["manage.reminderTest.errors.platformNotFound", "未找到对应的平台适配器，测试提醒未发送。"],
+  };
+
+  function reminderTestErrorText(error) {
+    const message = error && error.message ? String(error.message) : String(error || "");
+    const index = message.indexOf(":");
+    const marker = (index >= 0 ? message.slice(0, index) : message).trim();
+    const value = index >= 0 ? message.slice(index + 1).trim() : "";
+    if (marker === "test_rate_limited") {
+      return fmt("manage.reminderTest.errors.rateLimited", { seconds: value || "5" }, "发送过于频繁，请 {seconds} 秒后重试。");
+    }
+    if (marker === "test_send_failed") {
+      return fmt("manage.reminderTest.errors.sendFailed", { value: value || message }, "测试提醒发送失败：{value}");
+    }
+    const known = REMINDER_TEST_ERROR_KEYS[marker];
+    if (known) return t(known[0], known[1]);
+    return errorText(errorInfo(error));
+  }
+
+  async function sendTestReminder(button, select) {
+    const umo = select ? select.value : "";
+    if (!umo) return;
+    state.reminderTestUmo = umo;
+    setBusy(button, true);
+    if (select) select.disabled = true;
+    try {
+      const result = await apiPost("admin/reminders/test", { umo });
+      const sent = int(result && result.sent);
+      const key = result && result.per_game === true ? "manage.reminderTest.sentPerGame" : "manage.reminderTest.sent";
+      const fallback = key === "manage.reminderTest.sentPerGame"
+        ? "已向 {umo} 发送 {count} 条测试提醒（按游戏分条）"
+        : "已向 {umo} 发送 {count} 条测试提醒";
+      notify(fmt(key, { umo: str(result && result.umo) || umo, count: sent }, fallback));
+    } catch (failure) {
+      notify(reminderTestErrorText(failure));
+    } finally {
+      setBusy(button, false);
+      if (select && select.isConnected) select.disabled = !state.data.sessions.length;
     }
   }
 
@@ -1197,6 +1293,13 @@ export function createAdminPanel(ctx) {
       });
       return;
     }
+    const reminderTestSend = target.closest("[data-admin-reminder-test-send]");
+    if (reminderTestSend) {
+      const sectionNode = reminderTestSend.closest(".c-admin__section");
+      const selectNode = sectionNode ? sectionNode.querySelector("[data-admin-reminder-test-select]") : null;
+      void sendTestReminder(reminderTestSend, selectNode);
+      return;
+    }
     const reminderSave = target.closest("[data-admin-reminder-save]");
     if (reminderSave) {
       const sectionNode = reminderSave.closest(".c-admin__section");
@@ -1219,6 +1322,10 @@ export function createAdminPanel(ctx) {
       state.sessionQuery = target.value.slice(0, SEARCH_MAX);
       state.focusSearch = true;
       render();
+      return;
+    }
+    if (target.matches("[data-admin-reminder-test-select]")) {
+      state.reminderTestUmo = target.value;
       return;
     }
     if (target.matches("[data-admin-alias-input]")) {

@@ -36,6 +36,9 @@
       },
       "show_timezone": {
         "description": "Show the time zone after times (e.g. GMT+8)"
+      },
+      "enable_reminder_test": {
+        "description": "Show the “Force-push end reminder” test button on the manage tab"
       }
     },
     "advanced": {
@@ -420,6 +423,24 @@
           "perGameHint": "When enabled, both /activity command output and end reminders send one message per game; otherwise they are merged into one bubble.",
           "save": "Save message output settings",
           "saved": "Message output settings saved"
+        },
+        "reminderTest": {
+          "title": "Reminder test",
+          "hint": "Test messages are sent directly to the selected session; please confirm.",
+          "selectLabel": "Test session",
+          "option": "{umo} ({count} rules)",
+          "empty": "No subscribed sessions yet; add a subscription first.",
+          "send": "Force-push end reminder",
+          "sent": "Sent {count} test reminders to {umo}",
+          "sentPerGame": "Sent {count} test reminders to {umo} (one message per game)",
+          "errors": {
+            "disabled": "The reminder test button is disabled in the plugin configuration.",
+            "noSubscriptions": "This session has no subscription rules, so no test reminder can be sent.",
+            "noActivities": "The games subscribed by this session have no remindable activities right now.",
+            "rateLimited": "Too many test sends; retry in {seconds} seconds.",
+            "platformNotFound": "The platform adapter was not found, so the test reminder was not sent.",
+            "sendFailed": "Failed to send the test reminder: {value}"
+          }
         },
         "errors": {
           "invalid_parameter": "Invalid request parameters.",

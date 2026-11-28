@@ -36,6 +36,9 @@
       },
       "show_timezone": {
         "description": "在时间后显示时区（如 GMT+8）"
+      },
+      "enable_reminder_test": {
+        "description": "在管理页显示「强制推送结束提醒」测试按钮"
       }
     },
     "advanced": {
@@ -420,6 +423,24 @@
           "perGameHint": "开启后 /活动 指令与结束提醒均按每个游戏单独一条消息发送；关闭时合并为一个气泡。",
           "save": "保存消息输出设置",
           "saved": "消息输出设置已保存"
+        },
+        "reminderTest": {
+          "title": "提醒测试",
+          "hint": "测试消息会直接发送到所选会话，请确认。",
+          "selectLabel": "测试会话",
+          "option": "{umo}（{count} 条规则）",
+          "empty": "暂无订阅会话，请先在会话订阅中添加。",
+          "send": "强制推送结束提醒",
+          "sent": "已向 {umo} 发送 {count} 条测试提醒",
+          "sentPerGame": "已向 {umo} 发送 {count} 条测试提醒（按游戏分条）",
+          "errors": {
+            "disabled": "提醒测试按钮已在插件配置中关闭。",
+            "noSubscriptions": "该会话没有订阅规则，无法发送测试提醒。",
+            "noActivities": "该会话订阅的游戏当前没有可提醒的活动。",
+            "rateLimited": "发送过于频繁，请 {seconds} 秒后重试。",
+            "platformNotFound": "未找到对应的平台适配器，测试提醒未发送。",
+            "sendFailed": "测试提醒发送失败：{value}"
+          }
         },
         "errors": {
           "invalid_parameter": "请求参数不合法。",

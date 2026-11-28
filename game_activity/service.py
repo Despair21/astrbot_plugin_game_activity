@@ -33,6 +33,7 @@ SYNC_INTERVAL_MIN = 5
 SYNC_INTERVAL_MAX = 1440
 SEND_LIMIT_MAX = 20
 MANUAL_RATE_LIMIT_SECONDS = 30
+TEST_REMINDER_COOLDOWN_SECONDS = 5
 SETTINGS_STATE = "settings"
 SETTINGS_VERSION = 1
 DEFAULT_REMIND_DAYS_TEXT = "3,1"
@@ -226,6 +227,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         "poll_seconds": _as_int(view.get("poll_seconds"), 30, 10, 120),
         "show_covers": _as_bool(view.get("show_covers"), True),
         "show_timezone": _as_bool(view.get("show_timezone"), False),
+        "enable_reminder_test": _as_bool(view.get("enable_reminder_test"), False),
         "retention_days": _as_int(advanced.get("retention_days"), 7, 1, 90),
         "allow_insecure_http": _as_bool(advanced.get("allow_insecure_http"), False),
         "http_user_agent": _as_text(
@@ -275,6 +277,7 @@ class GameActivityService:
         self._sync_task: asyncio.Task | None = None
         self._transient_tasks: set[asyncio.Task] = set()
         self._last_manual_monotonic = 0.0
+        self._test_reminder_sent_at: dict[str, float] = {}
         self._session: aiohttp.ClientSession | None = None
         self._resolver: ValidatedResolver | None = None
         self._apply_settings(self.settings, rebuild_sources=True)
@@ -1027,6 +1030,100 @@ class GameActivityService:
 
         return await self.context.send_message(umo, MessageChain().message(text))
 
+    async def send_test_reminder(self, umo: str) -> dict[str, Any]:
+        """Deliver one immediate end-reminder test batch to a session.
+
+        The test reuses the real reminder formatter with a ``test`` marker and
+        synthetic jobs, so it never creates, updates or reads persisted
+        ``reminders`` job state. Only activities of the games the session is
+        subscribed to and that are not ended or removed are included.
+
+        Args:
+            umo: Target ``platform:type:session`` identifier.
+
+        Returns:
+            ``{"umo", "sent", "games", "per_game"}`` where ``sent`` counts the
+            delivered messages (one merged message or one message per game)
+            and ``games`` lists the game ids covered by the batch.
+
+        Raises:
+            ValueError: With ``reminder_test_disabled`` when the configuration
+                gate is off, ``no_subscriptions`` when the session has no
+                subscription rule, ``no_activities`` when the subscribed games
+                have no active/ending_soon/upcoming activity,
+                ``test_rate_limited:<seconds>`` while the per-session cooldown
+                is still active, ``platform_not_found`` when the sender reports
+                ``False``, or ``test_send_failed:<error>`` when the sender
+                raises.
+        """
+        if not self.config.get("enable_reminder_test"):
+            raise ValueError("reminder_test_disabled")
+        target = str(umo or "").strip()
+        game_ids = set(self.subscribed_games(target))
+        if not game_ids:
+            raise ValueError("no_subscriptions")
+        selected = [
+            activity
+            for activity in self.merged_activities()
+            if activity.get("game_id") in game_ids
+            and activity.get("status") in {"active", "ending_soon", "upcoming"}
+        ]
+        if not selected:
+            raise ValueError("no_activities")
+        now = time.monotonic()
+        elapsed = now - self._test_reminder_sent_at.get(target, float("-inf"))
+        if elapsed < TEST_REMINDER_COOLDOWN_SECONDS:
+            retry_after = max(1, int(TEST_REMINDER_COOLDOWN_SECONDS - elapsed))
+            raise ValueError(f"test_rate_limited:{retry_after}")
+        activities_by_key = {
+            str(activity.get("key") or ""): activity for activity in selected
+        }
+        jobs = [
+            {
+                "activity_key": str(activity.get("key") or ""),
+                "game_id": str(activity.get("game_id") or ""),
+                "threshold_days": 0,
+            }
+            for activity in selected
+        ]
+        per_game = self.per_game_messages
+        if per_game:
+            jobs_by_game: dict[str, list[dict[str, Any]]] = {}
+            for job in jobs:
+                jobs_by_game.setdefault(str(job["game_id"]), []).append(job)
+            batches = [
+                self.reminder_engine._format_batch(
+                    game_jobs, activities_by_key, test=True
+                )
+                for game_jobs in jobs_by_game.values()
+            ]
+        else:
+            batches = [
+                self.reminder_engine._format_batch(jobs, activities_by_key, test=True)
+            ]
+        sent = 0
+        for text in batches:
+            if not text:
+                continue
+            try:
+                delivered = await self._send_message(target, text)
+            except Exception as exc:  # noqa: BLE001 - classify every sender failure
+                raise ValueError(
+                    f"test_send_failed:{type(exc).__name__}",
+                ) from exc
+            if not delivered:
+                raise ValueError("platform_not_found")
+            sent += 1
+        self._test_reminder_sent_at[target] = time.monotonic()
+        return {
+            "umo": target,
+            "sent": sent,
+            "games": sorted(
+                {str(activity.get("game_id") or "") for activity in selected},
+            ),
+            "per_game": per_game,
+        }
+
     def all_activities(self) -> list[dict[str, Any]]:
         """Return every persisted activity across games."""
         result: list[dict[str, Any]] = []
@@ -1503,6 +1600,9 @@ class GameActivityService:
             "sessions": list(sessions.values()),
             "aliases": aliases,
             "games": self._games_meta(),
+            "features": {
+                "reminder_test": bool(self.config.get("enable_reminder_test")),
+            },
             "settings": self.settings_dto(),
         }
 

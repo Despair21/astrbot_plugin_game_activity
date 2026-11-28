@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 VIEW_DIR = Path(__file__).resolve().parent.parent / "views" / "activity"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -270,3 +274,109 @@ def test_app_module_growth_stays_moderate() -> None:
     assert len(app_lines) < 2250
     # The admin UI itself lives in admin.js rather than in app.js.
     assert len(ADMIN.read_text(encoding="utf-8").splitlines()) > 400
+
+
+# -- reminder test section static guards ----------------------------------
+
+
+def test_reminder_test_section_is_feature_gated() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    # bootstrap.features.reminder_test is normalized to a strict boolean and
+    # the section refuses to render unless the backend advertises it.
+    assert "featuresRaw.reminder_test === true" in admin
+    assert "features: { reminderTest:" in admin
+    assert "if (state.data.features.reminderTest !== true) return null;" in admin
+    # A filtered section list means "feature off" leaves no empty placeholder.
+    assert "renderReminderTest()," in admin
+    assert "].filter(Boolean);" in admin
+
+
+def test_reminder_test_controls_and_api_path() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    assert 'id: "admin-reminder-test-umo"' in admin
+    assert 'dataset: { adminReminderTestSelect: "1" }' in admin
+    assert 'dataset: { adminReminderTestSend: "1" }' in admin
+    assert 'target.closest("[data-admin-reminder-test-send]")' in admin
+    assert 'matches("[data-admin-reminder-test-select]")' in admin
+    assert '"admin/reminders/test"' in admin
+    assert "{ umo }" in admin
+    # Session options show the UMO plus its rule count, and an empty list
+    # disables the select instead of offering an invalid choice.
+    assert 'fmt("manage.reminderTest.option"' in admin
+    assert "select.disabled = true;" in admin
+    assert "send.disabled = !sessions.length;" in admin
+    for marker in (
+        "manage.reminderTest.title",
+        "manage.reminderTest.hint",
+        "manage.reminderTest.send",
+        "manage.reminderTest.sent",
+        "manage.reminderTest.sentPerGame",
+    ):
+        assert marker in admin, marker
+    # The success toast names the UMO and count and mentions per-game splitting.
+    assert "已向 {umo} 发送 {count} 条测试提醒" in admin
+    assert "按游戏分条" in admin
+    # Errors keep the previous choice because the panel is not re-rendered.
+    assert "state.reminderTestUmo = target.value;" in admin
+    for marker in (
+        "reminder_test_disabled",
+        "no_subscriptions",
+        "no_activities",
+        "test_rate_limited",
+        "platform_not_found",
+        "test_send_failed",
+    ):
+        assert marker in admin, marker
+
+
+def test_reminder_test_i18n_keys_exist_in_both_locales() -> None:
+    required = (
+        ("config", "view", "enable_reminder_test", "description"),
+        ("views", "activity", "manage", "reminderTest", "title"),
+        ("views", "activity", "manage", "reminderTest", "hint"),
+        ("views", "activity", "manage", "reminderTest", "selectLabel"),
+        ("views", "activity", "manage", "reminderTest", "option"),
+        ("views", "activity", "manage", "reminderTest", "empty"),
+        ("views", "activity", "manage", "reminderTest", "send"),
+        ("views", "activity", "manage", "reminderTest", "sent"),
+        ("views", "activity", "manage", "reminderTest", "sentPerGame"),
+        ("views", "activity", "manage", "reminderTest", "errors", "disabled"),
+        ("views", "activity", "manage", "reminderTest", "errors", "noSubscriptions"),
+        ("views", "activity", "manage", "reminderTest", "errors", "noActivities"),
+        ("views", "activity", "manage", "reminderTest", "errors", "rateLimited"),
+        ("views", "activity", "manage", "reminderTest", "errors", "platformNotFound"),
+        ("views", "activity", "manage", "reminderTest", "errors", "sendFailed"),
+    )
+    payloads = {}
+    for locale, path in (("zh-CN", I18N_ZH), ("en-US", I18N_EN)):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payloads[locale] = payload
+        for keys in required:
+            node = payload
+            for key in keys:
+                assert isinstance(node, dict) and key in node, (locale, keys)
+                node = node[key]
+            assert isinstance(node, str) and node.strip(), (locale, keys)
+    zh = payloads["zh-CN"]
+    en = payloads["en-US"]
+    assert (
+        zh["config"]["view"]["enable_reminder_test"]["description"]
+        != en["config"]["view"]["enable_reminder_test"]["description"]
+    )
+    assert (
+        zh["views"]["activity"]["manage"]["reminderTest"]["send"]
+        != en["views"]["activity"]["manage"]["reminderTest"]["send"]
+    )
+
+
+def test_admin_module_passes_node_syntax_check() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    completed = subprocess.run(
+        [node, "--check", str(ADMIN)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr

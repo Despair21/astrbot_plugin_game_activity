@@ -279,6 +279,11 @@
         "type": "bool",
         "description": "在时间后显示时区（如 GMT+8）",
         "default": false
+      },
+      "enable_reminder_test": {
+        "type": "bool",
+        "description": "在管理页显示「强制推送结束提醒」测试按钮",
+        "default": false
       }
     }
   },

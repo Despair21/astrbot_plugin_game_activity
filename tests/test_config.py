@@ -97,6 +97,7 @@ def test_normalize_config_defaults() -> None:
     assert "target_umos" not in config
     assert config["retention_days"] == 7
     assert config["poll_seconds"] == 30
+    assert config["enable_reminder_test"] is False
 
 
 def test_normalize_config_clamps_invalid_values() -> None:
@@ -115,7 +116,11 @@ def test_normalize_config_clamps_invalid_values() -> None:
                 "max_sends_per_tick": 0,
                 "target_umos": ["umo_a", "", 5],
             },
-            "view": {"poll_seconds": 1, "show_covers": False},
+            "view": {
+                "poll_seconds": 1,
+                "show_covers": False,
+                "enable_reminder_test": "yes",
+            },
             "advanced": {"retention_days": 999, "allow_insecure_http": True},
         },
     )
@@ -132,6 +137,7 @@ def test_normalize_config_clamps_invalid_values() -> None:
     assert config["per_game_messages"] is False
     assert config["poll_seconds"] == 10
     assert config["show_covers"] is False
+    assert config["enable_reminder_test"] is False
     assert config["retention_days"] == 90
     assert config["allow_insecure_http"] is True
 
@@ -779,9 +785,11 @@ def test_admin_bootstrap_shape(data_root) -> None:
         "sessions",
         "aliases",
         "games",
+        "features",
         "settings",
     }
     assert payload["schema_version"] == 1
+    assert payload["features"] == {"reminder_test": False}
     assert payload["sessions"] == [
         {
             "umo": umo,

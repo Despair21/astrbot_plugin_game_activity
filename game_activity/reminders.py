@@ -572,6 +572,7 @@ class ReminderEngine:
     def _format_batch(
         jobs: list[dict[str, Any]],
         by_key: dict[str, dict[str, Any]],
+        test: bool = False,
     ) -> str:
         """Render one delivery batch grouped by game and ending time.
 
@@ -581,10 +582,14 @@ class ReminderEngine:
         Args:
             jobs: Due jobs for one target.
             by_key: ``activity_key -> merged activity`` lookup.
+            test: When true, render the manual test variant: the header reads
+                ``活动即将结束提醒（测试）：`` and every activity line ends with
+                ``（测试提醒）`` so nobody mistakes it for a real reminder.
 
         Returns:
             The reminder message, or an empty string when nothing renders.
         """
+        header = "活动即将结束提醒（测试）：\n" if test else "活动即将结束提醒：\n"
         grouped: dict[str, dict[str, Any]] = {}
         for job in jobs:
             activity_key = str(job.get("activity_key") or "")
@@ -630,13 +635,16 @@ class ReminderEngine:
                 )
                 end_text = str(activity.get("end_iso") or "").replace("T", " ")[:16]
                 kind = str(activity.get("kind") or "")
+                if test:
+                    note = "（测试提醒）"
+                else:
+                    note = f"（提前 {thresholds}提醒）"
                 lines.append(
-                    f"「{activity.get('name') or ''}」{kind} 将于 {end_text} 结束"
-                    f"（提前 {thresholds}提醒）",
+                    f"「{activity.get('name') or ''}」{kind} 将于 {end_text} 结束{note}",
                 )
                 shown += 1
         hidden = len(ordered) - shown
         body = "\n".join(lines)
         if hidden > 0:
             body += f"\n另有 {hidden} 条活动提醒未显示，请使用 /活动列表 查看。"
-        return ("活动即将结束提醒：\n" + body)[:MAX_TEXT_CHARS]
+        return (header + body)[:MAX_TEXT_CHARS]
