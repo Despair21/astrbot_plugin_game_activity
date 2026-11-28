@@ -226,16 +226,12 @@ class ReminderEngine:
         remind_days = list(config.get("remind_days") or [1])
         remind_time = str(config.get("remind_time") or "10:00")
         grace_seconds = max(0, int(config.get("max_grace_hours", 48))) * 3600
-        targets_override = [
-            str(umo) for umo in (config.get("target_umos") or []) if str(umo).strip()
-        ]
         by_key = {str(activity.get("key") or ""): activity for activity in activities}
 
         stats["created"] += self._ensure_jobs(
             items,
             activities,
             subscriptions,
-            targets_override,
             remind_days,
             remind_time,
             now,
@@ -265,7 +261,6 @@ class ReminderEngine:
         items: dict[str, Any],
         activities: list[dict[str, Any]],
         subscriptions: dict[str, list[str]],
-        targets_override: list[str],
         remind_days: list[int],
         remind_time: str,
         now: int,
@@ -290,11 +285,7 @@ class ReminderEngine:
                     source_id,
                 )
                 continue
-            targets = self._targets_for(
-                activity,
-                subscriptions,
-                targets_override,
-            )
+            targets = self._targets_for(activity, subscriptions)
             for threshold in remind_days:
                 key = f"{activity_key}#{threshold}"
                 existing = items.get(key)
@@ -362,12 +353,11 @@ class ReminderEngine:
     def _targets_for(
         activity: dict[str, Any],
         subscriptions: dict[str, list[str]],
-        targets_override: list[str],
     ) -> list[str]:
+        """Return the deduplicated subscriber UMOs for one activity's game."""
         game_id = str(activity.get("game_id") or "")
-        combined = list(subscriptions.get(game_id) or []) + targets_override
         result: list[str] = []
-        for umo in combined:
+        for umo in subscriptions.get(game_id) or []:
             text = str(umo).strip()
             if text and text not in result:
                 result.append(text)
@@ -514,31 +504,70 @@ class ReminderEngine:
         jobs: list[dict[str, Any]],
         by_key: dict[str, dict[str, Any]],
     ) -> str:
-        seen: dict[str, int] = {}
-        lines: list[str] = []
+        """Render one delivery batch grouped by game and ending time.
+
+        Multiple thresholds for the same activity are merged into a single
+        line such as ``（提前 3 天、1 天提醒）``; the game header appears once.
+
+        Args:
+            jobs: Due jobs for one target.
+            by_key: ``activity_key -> merged activity`` lookup.
+
+        Returns:
+            The reminder message, or an empty string when nothing renders.
+        """
+        grouped: dict[str, dict[str, Any]] = {}
         for job in jobs:
-            activity = by_key.get(str(job.get("activity_key") or ""))
+            activity_key = str(job.get("activity_key") or "")
+            activity = by_key.get(activity_key)
             if activity is None:
                 continue
-            activity_key = str(job.get("activity_key") or "")
-            threshold = int(job.get("threshold_days") or 0)
-            if activity_key in seen and seen[activity_key] <= threshold:
-                continue
-            seen[activity_key] = threshold
-            game_name = GAME_NAMES.get(
-                str(activity.get("game_id") or ""),
-                str(activity.get("game_id") or ""),
+            entry = grouped.setdefault(
+                activity_key,
+                {"activity": activity, "thresholds": set()},
             )
-            end_text = str(activity.get("end_iso") or "").replace("T", " ")[:16]
-            lines.append(
-                f"⏰ {game_name} · {activity.get('name') or ''} "
-                f"将于 {end_text} 结束（提前 {threshold} 天提醒）",
-            )
-        if not lines:
+            entry["thresholds"].add(int(job.get("threshold_days") or 0))
+        if not grouped:
             return ""
-        hidden = len(lines) - MAX_LINES
-        body = "\n".join(lines[:MAX_LINES])
+
+        ordered = sorted(
+            grouped.values(),
+            key=lambda entry: (
+                int(entry["activity"].get("end_epoch") or 0),
+                str(entry["activity"].get("key") or ""),
+            ),
+        )
+        by_game: dict[str, list[dict[str, Any]]] = {}
+        for entry in ordered:
+            game_id = str(entry["activity"].get("game_id") or "")
+            by_game.setdefault(game_id, []).append(entry)
+        lines: list[str] = []
+        shown = 0
+        for game_id in sorted(
+            by_game,
+            key=lambda game: int(
+                by_game[game][0]["activity"].get("end_epoch") or 0,
+            ),
+        ):
+            if shown >= MAX_LINES:
+                break
+            lines.append(f"【{GAME_NAMES.get(game_id, game_id)}】")
+            for entry in by_game[game_id]:
+                if shown >= MAX_LINES:
+                    break
+                activity = entry["activity"]
+                thresholds = "、".join(
+                    f"{day} 天" for day in sorted(entry["thresholds"], reverse=True)
+                )
+                end_text = str(activity.get("end_iso") or "").replace("T", " ")[:16]
+                kind = str(activity.get("kind") or "")
+                lines.append(
+                    f"「{activity.get('name') or ''}」{kind} 将于 {end_text} 结束"
+                    f"（提前 {thresholds}提醒）",
+                )
+                shown += 1
+        hidden = len(ordered) - shown
+        body = "\n".join(lines)
         if hidden > 0:
-            body += f"\n另有 {hidden} 条提醒未显示，请使用 /活动列表 查看。"
-        text = "活动即将结束提醒：\n" + body
-        return text[:MAX_TEXT_CHARS]
+            body += f"\n另有 {hidden} 条活动提醒未显示，请使用 /活动列表 查看。"
+        return ("活动即将结束提醒：\n" + body)[:MAX_TEXT_CHARS]

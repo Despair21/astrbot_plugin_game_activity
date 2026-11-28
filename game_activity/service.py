@@ -1,8 +1,10 @@
-"""Orchestration of configuration, sync, queries and reminder delivery."""
+"""Orchestration of configuration, sync, queries, storage and reminder delivery."""
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,23 +13,52 @@ from typing import Any
 import aiohttp
 
 from .adapters import ADAPTERS, normalize_sources
+from .db import ActivityDB
 from .diff import apply_source_items, derive_status
 from .fetch import FetchError, ValidatedResolver, fetch_with_retry
 from .merge import merge_activities
 from .models import (
     DTO_FIELDS,
+    GAME_IDS,
     GAME_NAMES,
     SCHEMA_VERSION,
     SourceConfig,
     load_zone,
 )
-from .reminders import ReminderEngine, parse_remind_days
+from .reminders import ReminderEngine, parse_remind_days, parse_remind_time
 from .store import Store
 
+PLUGIN_VERSION = "0.2.0"
 SYNC_INTERVAL_MIN = 5
 SYNC_INTERVAL_MAX = 1440
 SEND_LIMIT_MAX = 20
 MANUAL_RATE_LIMIT_SECONDS = 30
+SETTINGS_STATE = "settings"
+SETTINGS_VERSION = 1
+DEFAULT_REMIND_DAYS_TEXT = "3,1"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "version": SETTINGS_VERSION,
+    "sources": [
+        {
+            "game": game_id,
+            "enabled": True,
+            "priority": 100,
+            "url": "",
+            "adapter": "starrail_assistant_v1",
+            "timezone": "Asia/Shanghai",
+        }
+        for game_id in GAME_IDS
+    ],
+    "reminder": {
+        "enabled": True,
+        "remind_days_before": DEFAULT_REMIND_DAYS_TEXT,
+        "remind_time": "10:00",
+        "max_grace_hours": 48,
+        "max_sends_per_tick": 5,
+    },
+    "output": {"per_game_messages": False},
+}
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -47,6 +78,109 @@ def _as_text(value: Any, default: str) -> str:
     return text or default
 
 
+def _as_remind_days_text(value: Any) -> str:
+    """Normalize a ``remind_days_before`` value into a comma separated string.
+
+    Args:
+        value: Raw setting, either a comma separated string or a list.
+
+    Returns:
+        Deduplicated days in input order, or ``"3,1"`` when nothing is valid.
+    """
+    if isinstance(value, str):
+        items: list[Any] = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = []
+    days: list[int] = []
+    for raw in items:
+        try:
+            day = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 <= day <= 365 and day not in days:
+            days.append(day)
+    return ",".join(str(day) for day in days) or DEFAULT_REMIND_DAYS_TEXT
+
+
+def _as_remind_time_text(value: Any) -> str:
+    """Normalize a ``HH:MM`` reminder time, falling back to ``10:00``."""
+    hour, minute = parse_remind_time(value)
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _normalize_reminder(raw: Any) -> dict[str, Any]:
+    """Normalize one ``reminder`` settings section with defensive clamping.
+
+    Args:
+        raw: Raw reminder mapping; anything else yields the defaults.
+
+    Returns:
+        A sanitized reminder mapping without ``target_umos``.
+    """
+    reminder = raw if isinstance(raw, dict) else {}
+    return {
+        "enabled": _as_bool(reminder.get("enabled"), True),
+        "remind_days_before": _as_remind_days_text(
+            reminder.get("remind_days_before"),
+        ),
+        "remind_time": _as_remind_time_text(reminder.get("remind_time")),
+        "max_grace_hours": _as_int(reminder.get("max_grace_hours"), 48, 0, 168),
+        "max_sends_per_tick": _as_int(reminder.get("max_sends_per_tick"), 5, 1, 20),
+    }
+
+
+def normalize_settings(raw: Any, legacy_config: Any = None) -> dict[str, Any]:
+    """Build the persisted settings document from state or legacy config.
+
+    Args:
+        raw: Settings state previously written to ``state/settings.json``. When
+            it is not a mapping (first start), ``legacy_config`` supplies
+            ``sources`` and ``reminder``.
+        legacy_config: Legacy AstrBot plugin configuration used only while the
+            settings state is absent.
+
+    Returns:
+        A complete settings mapping. ``target_umos`` is never carried over; the
+        fixed reminder targets live in the SQLite subscription store now.
+    """
+    settings = raw if isinstance(raw, dict) else {}
+    legacy = legacy_config if isinstance(legacy_config, dict) else {}
+
+    raw_sources = settings.get("sources")
+    if not isinstance(raw_sources, list):
+        legacy_sources = legacy.get("sources")
+        raw_sources = legacy_sources if isinstance(legacy_sources, list) else None
+    if isinstance(raw_sources, list) and raw_sources:
+        sources = [
+            copy.deepcopy(entry) for entry in raw_sources if isinstance(entry, dict)
+        ]
+        if not sources:
+            sources = copy.deepcopy(DEFAULT_SETTINGS["sources"])
+    else:
+        sources = copy.deepcopy(DEFAULT_SETTINGS["sources"])
+
+    reminder_raw = settings.get("reminder")
+    if not isinstance(reminder_raw, dict):
+        reminder_raw = legacy.get("reminder")
+    output_raw = settings.get("output")
+    if not isinstance(output_raw, dict):
+        output_raw = {}
+
+    return {
+        "version": SETTINGS_VERSION,
+        "sources": sources,
+        "reminder": _normalize_reminder(reminder_raw),
+        "output": {
+            "per_game_messages": _as_bool(
+                output_raw.get("per_game_messages"),
+                False,
+            ),
+        },
+    }
+
+
 def normalize_config(raw: Any) -> dict[str, Any]:
     """Normalize the plugin configuration with defensive range clamping."""
     config = dict(raw) if isinstance(raw, dict) else {}
@@ -62,7 +196,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     if not remind_days:
         remind_days = [1]
     targets = reminder.get("target_umos")
-    target_umos = [
+    legacy_target_umos = [
         str(umo).strip() for umo in (targets if isinstance(targets, list) else [])
     ]
     return {
@@ -85,8 +219,9 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         "remind_days": remind_days,
         "remind_time": _as_text(reminder.get("remind_time"), "10:00"),
         "max_grace_hours": _as_int(reminder.get("max_grace_hours"), 48, 0, 168),
-        "target_umos": [umo for umo in target_umos if umo],
         "max_sends_per_tick": _as_int(reminder.get("max_sends_per_tick"), 5, 1, 20),
+        "legacy_target_umos": [umo for umo in legacy_target_umos if umo],
+        "per_game_messages": False,
         "default_game": _as_text(view.get("default_game"), ""),
         "poll_seconds": _as_int(view.get("poll_seconds"), 30, 10, 120),
         "show_covers": _as_bool(view.get("show_covers"), True),
@@ -95,7 +230,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         "allow_insecure_http": _as_bool(advanced.get("allow_insecure_http"), False),
         "http_user_agent": _as_text(
             advanced.get("http_user_agent"),
-            "Mozilla/5.0 (compatible; astrbot-plugin-game-activity/0.1.0)",
+            "Mozilla/5.0 (compatible; astrbot-plugin-game-activity/0.2.0)",
         ),
     }
 
@@ -115,20 +250,22 @@ class GameActivityService:
         self.logger = logger
         self.context = context
         self.clock = clock
+        self.raw_config = dict(config) if isinstance(config, dict) else {}
         self.store = Store(data_root, logger)
+        self.db = ActivityDB(data_root, logger)
         self.config = normalize_config(config)
-        self.sources, self.config_warnings = normalize_sources(
-            (dict(config) if isinstance(config, dict) else {}).get("sources"),
-            allow_insecure_http=self.config["allow_insecure_http"],
-        )
+        self.settings = normalize_settings(None, self.raw_config)
         self.reminder_engine = ReminderEngine(self.store, logger)
         self.snapshots: dict[str, dict[str, Any]] = {}
         self.source_states: dict[str, dict[str, Any]] = {}
+        self.aliases: dict[str, str] = {}
+        self.subscription_rules: list[dict] = []
         self.subscriptions: dict[str, list[str]] = {}
         self.sync_status = "idle"
         self.last_sync_at = 0
         self.sync_error = ""
         self.started = False
+        self._db_ready = False
         self._data_dir_writable = True
         self._started_at = 0
         self._stop = asyncio.Event()
@@ -140,6 +277,210 @@ class GameActivityService:
         self._last_manual_monotonic = 0.0
         self._session: aiohttp.ClientSession | None = None
         self._resolver: ValidatedResolver | None = None
+        self._apply_settings(self.settings, rebuild_sources=True)
+
+    # -- settings ----------------------------------------------------------
+
+    @property
+    def per_game_messages(self) -> bool:
+        """Return whether command output must be split per subscribed game."""
+        output = self.settings.get("output")
+        return _as_bool(
+            output.get("per_game_messages") if isinstance(output, dict) else None,
+            False,
+        )
+
+    def _apply_settings(
+        self,
+        settings: dict[str, Any],
+        *,
+        rebuild_sources: bool = False,
+    ) -> None:
+        """Apply one settings document to the runtime configuration.
+
+        Args:
+            settings: Complete, normalized settings mapping.
+            rebuild_sources: Rebuild ``self.sources`` from the settings sources
+                section; required on start and after a sources update.
+        """
+        self.settings = settings
+        reminder = settings.get("reminder")
+        if not isinstance(reminder, dict):
+            reminder = {}
+        output = settings.get("output")
+        if not isinstance(output, dict):
+            output = {}
+        self.config.update(
+            {
+                "remind_enabled": _as_bool(reminder.get("enabled"), True),
+                "remind_days": parse_remind_days(
+                    reminder.get("remind_days_before"),
+                )
+                or [1],
+                "remind_time": _as_text(reminder.get("remind_time"), "10:00"),
+                "max_grace_hours": _as_int(
+                    reminder.get("max_grace_hours"),
+                    48,
+                    0,
+                    168,
+                ),
+                "max_sends_per_tick": _as_int(
+                    reminder.get("max_sends_per_tick"),
+                    5,
+                    1,
+                    20,
+                ),
+                "per_game_messages": _as_bool(
+                    output.get("per_game_messages"),
+                    False,
+                ),
+                "sources": copy.deepcopy(settings.get("sources") or []),
+            },
+        )
+        self.config.pop("target_umos", None)
+        if rebuild_sources:
+            self.sources, self.config_warnings = normalize_sources(
+                settings.get("sources"),
+                allow_insecure_http=self.config["allow_insecure_http"],
+            )
+
+    def _persist_settings(self, settings: dict[str, Any]) -> None:
+        """Write the settings document atomically (raises ``OSError``)."""
+        self.store.save_state(SETTINGS_STATE, settings)
+
+    def _load_persisted_settings(self) -> None:
+        """Load settings from disk, seeding them from legacy config if absent."""
+        stored = self.store.load_state(SETTINGS_STATE, {})
+        first_start = not stored
+        if first_start:
+            settings = normalize_settings(None, self.raw_config)
+        else:
+            settings = normalize_settings(stored, None)
+        if first_start or settings != stored:
+            try:
+                self._persist_settings(settings)
+            except OSError as exc:
+                self._data_dir_writable = False
+                self.logger.warning("Failed to persist settings: %s", exc)
+        if first_start:
+            self.logger.info(
+                "Initialized plugin settings from legacy configuration",
+            )
+        self._apply_settings(settings, rebuild_sources=True)
+
+    def source_configs(self) -> list[dict[str, Any]]:
+        """Return the JSON-serializable raw source entries for the dashboard."""
+        sources = self.settings.get("sources")
+        if not isinstance(sources, list):
+            return []
+        return copy.deepcopy(
+            [entry for entry in sources if isinstance(entry, dict)],
+        )
+
+    def settings_dto(self) -> dict[str, Any]:
+        """Return the sanitized settings document with UI metadata."""
+        reminder = self.settings.get("reminder")
+        if not isinstance(reminder, dict):
+            reminder = {}
+        version = self.settings.get("version")
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "version": int(version) if isinstance(version, int) else SETTINGS_VERSION,
+            "sources": self.source_configs(),
+            "reminder": {
+                "enabled": _as_bool(reminder.get("enabled"), True),
+                "remind_days_before": _as_text(
+                    reminder.get("remind_days_before"),
+                    DEFAULT_REMIND_DAYS_TEXT,
+                ),
+                "remind_time": _as_text(reminder.get("remind_time"), "10:00"),
+                "max_grace_hours": _as_int(
+                    reminder.get("max_grace_hours"),
+                    48,
+                    0,
+                    168,
+                ),
+                "max_sends_per_tick": _as_int(
+                    reminder.get("max_sends_per_tick"),
+                    5,
+                    1,
+                    20,
+                ),
+            },
+            "output": {"per_game_messages": self.per_game_messages},
+            "games": self._games_meta(),
+            "source_warnings": list(self.config_warnings),
+        }
+
+    async def save_settings_section(
+        self,
+        section: str,
+        value: Any,
+    ) -> dict[str, Any]:
+        """Validate, persist and apply one settings section.
+
+        Args:
+            section: One of ``sources``, ``reminder`` or ``output``.
+            value: Replacement value for that section.
+
+        Returns:
+            The updated :meth:`settings_dto` payload.
+
+        Raises:
+            ValueError: With ``settings_section_invalid:<section>``,
+                ``settings_invalid:<section>`` or ``source_invalid:<detail>``.
+        """
+        if section == "sources":
+            return await self._save_source_settings(value)
+        if section not in {"reminder", "output"}:
+            raise ValueError(f"settings_section_invalid:{section}")
+        if not isinstance(value, dict):
+            raise ValueError(f"settings_invalid:{section}")
+        settings = copy.deepcopy(self.settings)
+        if section == "reminder":
+            reminder = settings.get("reminder")
+            merged = dict(reminder) if isinstance(reminder, dict) else {}
+            merged.update(value)
+            settings["reminder"] = _normalize_reminder(merged)
+        else:
+            output = settings.get("output")
+            merged_output = dict(output) if isinstance(output, dict) else {}
+            merged_output.update(value)
+            settings["output"] = {
+                "per_game_messages": _as_bool(
+                    merged_output.get("per_game_messages"),
+                    False,
+                ),
+            }
+        self._persist_settings(settings)
+        self._apply_settings(settings, rebuild_sources=False)
+        return self.settings_dto()
+
+    async def _save_source_settings(self, value: Any) -> dict[str, Any]:
+        """Validate and apply a new ``sources`` settings section."""
+        if not isinstance(value, list):
+            raise ValueError("source_invalid:not_list")
+        if value:
+            sources, warnings = normalize_sources(
+                value,
+                allow_insecure_http=self.config["allow_insecure_http"],
+            )
+            if warnings:
+                raise ValueError(f"source_invalid:{warnings[0]}")
+            if not sources:
+                raise ValueError("source_invalid:empty")
+            entries = copy.deepcopy(value)
+        else:
+            entries = copy.deepcopy(DEFAULT_SETTINGS["sources"])
+        settings = copy.deepcopy(self.settings)
+        settings["sources"] = entries
+        self._persist_settings(settings)
+        self._apply_settings(settings, rebuild_sources=True)
+        self._load_snapshots_for_sources(prune=True)
+        self.logger.info("Saved %s activity source(s)", len(entries))
+        if any(source.enabled for source in self.sources):
+            await self.start_manual_sync(None)
+        return self.settings_dto()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -152,10 +493,15 @@ class GameActivityService:
         self.store.ensure_dirs()
         self._data_dir_writable = self.store.probe_writable()
         self.store.cleanup_temp_files()
+        await asyncio.to_thread(self.db.initialize)
+        self._db_ready = True
+        self._load_persisted_settings()
+        self._load_alias_cache()
+        await self._migrate_legacy_state()
+        self._load_subscription_cache()
         for warning in self.config_warnings:
             self.logger.warning("Source config: %s", warning)
-        for game_id in {source.game_id for source in self.sources}:
-            self.snapshots[game_id] = self.store.load_snapshot(game_id)
+        self._load_snapshots_for_sources(prune=True)
         cache_state = self.store.load_state(
             "http_cache",
             {"schema_version": SCHEMA_VERSION, "sources": {}},
@@ -166,17 +512,6 @@ class GameActivityService:
                 str(key): value
                 for key, value in stored_sources.items()
                 if isinstance(value, dict)
-            }
-        subscription_state = self.store.load_state(
-            "subscriptions",
-            {"schema_version": SCHEMA_VERSION, "by_game": {}},
-        )
-        by_game = subscription_state.get("by_game")
-        if isinstance(by_game, dict):
-            self.subscriptions = {
-                str(game): [str(umo) for umo in umos if isinstance(umo, str)]
-                for game, umos in by_game.items()
-                if isinstance(umos, list)
             }
         self._resolver = ValidatedResolver()
         timeout = aiohttp.ClientTimeout(total=self.config["request_timeout_seconds"])
@@ -212,7 +547,7 @@ class GameActivityService:
             self._session = None
         self._resolver = None
         await self._save_http_cache()
-        await self._save_subscriptions()
+        await self.persist_subscriptions()
 
     async def _sync_loop(self) -> None:
         interval = self.config["sync_interval_minutes"] * 60
@@ -248,6 +583,138 @@ class GameActivityService:
             await asyncio.wait_for(self._stop.wait(), timeout=seconds)
         except asyncio.TimeoutError:
             pass
+
+    # -- storage cache -----------------------------------------------------
+
+    def _ensure_db_ready(self) -> None:
+        """Initialize the SQLite store on first use (idempotent)."""
+        if self._db_ready:
+            return
+        self.db.initialize()
+        self._db_ready = True
+
+    def _load_alias_cache(self) -> None:
+        """Reload the ``alias_key -> game_id`` lookup from the database."""
+        try:
+            rows = self.db.list_aliases()
+        except sqlite3.Error:
+            rows = []
+        self.aliases = {
+            str(row.get("alias_key") or ""): str(row.get("game_id") or "")
+            for row in rows
+            if row.get("alias_key") and row.get("game_id")
+        }
+
+    def _load_subscription_cache(self) -> None:
+        """Reload subscription rules and the ``game -> [umo]`` mapping."""
+        try:
+            rows = self.db.list_subscriptions()
+        except sqlite3.Error:
+            rows = []
+        self.subscription_rules = rows
+        mapping: dict[str, list[str]] = {}
+        for row in rows:
+            game_id = str(row.get("game_id") or "")
+            umo = str(row.get("umo") or "")
+            if not game_id or not umo:
+                continue
+            subscribers = mapping.setdefault(game_id, [])
+            if umo not in subscribers:
+                subscribers.append(umo)
+        self.subscriptions = mapping
+
+    async def _migrate_legacy_state(self) -> None:
+        """Migrate the JSON subscription state and legacy fixed reminder targets."""
+        state = self.store.load_state(
+            "subscriptions",
+            {"schema_version": SCHEMA_VERSION, "by_game": {}},
+        )
+        by_game = state.get("by_game")
+        if not isinstance(by_game, dict):
+            by_game = {}
+        migrated_meta = await asyncio.to_thread(
+            self.db.get_meta,
+            "legacy_subscriptions_migrated",
+        )
+        if migrated_meta is None:
+            inserted = await asyncio.to_thread(
+                self.db.migrate_legacy_subscriptions,
+                by_game,
+            )
+            await asyncio.to_thread(
+                self.db.set_meta,
+                "legacy_subscriptions_migrated",
+                "1",
+            )
+            if inserted:
+                self.logger.info(
+                    "Migrated %s legacy subscription row(s) into SQLite",
+                    inserted,
+                )
+        legacy_path = self.store.state_dir / "subscriptions.json"
+        if legacy_path.exists():
+            try:
+                legacy_path.replace(
+                    legacy_path.with_name(legacy_path.name + ".migrated"),
+                )
+                self.logger.info("Renamed migrated subscriptions.json")
+            except OSError as exc:
+                self.logger.warning(
+                    "Failed to rename legacy subscriptions file: %s",
+                    exc,
+                )
+
+        targets_meta = await asyncio.to_thread(
+            self.db.get_meta,
+            "legacy_targets_migrated",
+        )
+        if targets_meta is not None:
+            return
+        raw_targets = self.config.get("legacy_target_umos")
+        targets = [
+            str(umo).strip()
+            for umo in (raw_targets if isinstance(raw_targets, list) else [])
+        ]
+        targets = [umo for umo in dict.fromkeys(targets) if umo]
+        game_ids = sorted(self.known_games())
+        migrated_targets = 0
+        for umo in targets:
+            if not game_ids:
+                break
+            try:
+                rows = await asyncio.to_thread(
+                    self.db.add_subscriptions,
+                    umo,
+                    game_ids,
+                    known_games=game_ids,
+                )
+            except ValueError:
+                self.logger.warning("Skipping invalid legacy reminder target %r", umo)
+                continue
+            migrated_targets += len(rows)
+        await asyncio.to_thread(
+            self.db.set_meta,
+            "legacy_targets_migrated",
+            "1",
+        )
+        if migrated_targets:
+            self.logger.info(
+                "Migrated %s fixed reminder target subscription(s)",
+                migrated_targets,
+            )
+
+    def _load_snapshots_for_sources(self, *, prune: bool = False) -> None:
+        """Load snapshots for configured games, optionally dropping stale ones."""
+        game_ids = {source.game_id for source in self.sources}
+        if prune:
+            self.snapshots = {
+                game_id: snapshot
+                for game_id, snapshot in self.snapshots.items()
+                if game_id in game_ids
+            }
+        for game_id in game_ids:
+            if game_id not in self.snapshots:
+                self.snapshots[game_id] = self.store.load_snapshot(game_id)
 
     # -- sync --------------------------------------------------------------
 
@@ -298,7 +765,10 @@ class GameActivityService:
             }
 
     async def _sync_source(
-        self, source: SourceConfig, *, force: bool
+        self,
+        source: SourceConfig,
+        *,
+        force: bool,
     ) -> dict[str, Any]:
         now = int(self.clock())
         state = self.source_states.setdefault(
@@ -504,21 +974,6 @@ class GameActivityService:
                 self._data_dir_writable = False
                 self.logger.warning("Failed to persist http cache: %s", exc)
 
-    async def _save_subscriptions(self) -> None:
-        async with self._state_lock:
-            try:
-                await asyncio.to_thread(
-                    self.store.save_state,
-                    "subscriptions",
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "by_game": self.subscriptions,
-                    },
-                )
-            except OSError as exc:
-                self._data_dir_writable = False
-                self.logger.warning("Failed to persist subscriptions: %s", exc)
-
     # -- reminders ---------------------------------------------------------
 
     async def run_reminder_tick(self) -> dict[str, int]:
@@ -531,12 +986,11 @@ class GameActivityService:
             "remind_time": self.config["remind_time"],
             "max_grace_hours": self.config["max_grace_hours"],
             "max_sends_per_tick": self.config["max_sends_per_tick"],
-            "target_umos": self.config["target_umos"],
         }
         stats = await self.reminder_engine.tick(
             now=now,
             activities=self.all_activities(),
-            subscriptions=self.subscriptions,
+            subscriptions=self.subscriptions_by_game(),
             config=config,
             send_message=self._send_message,
             timezones=timezones,
@@ -564,8 +1018,8 @@ class GameActivityService:
                 self.logger.warning(
                     "QQ official group proactive send to %s depends on AstrBot's "
                     "in-process group scene cache; a cold group may be silently "
-                    "skipped by the core. Warm the group with any group message or "
-                    "/活动订阅 first; 'sent' is not a platform delivery receipt.",
+                    "skipped by the core. Warm the group with any group message "
+                    "first; 'sent' is not a platform delivery receipt.",
                     umo,
                 )
         from astrbot.api.event import MessageChain
@@ -585,8 +1039,8 @@ class GameActivityService:
         return {source.source_id: source.priority for source in self.sources}
 
     def known_games(self) -> set[str]:
-        """Return the game ids this service can answer for."""
-        return {source.game_id for source in self.sources} | set(self.snapshots)
+        """Return the game ids of every configured source (not stale snapshots)."""
+        return {source.game_id for source in self.sources}
 
     def merged_activities(self) -> list[dict[str, Any]]:
         """Return merged DTO dictionaries for display and API responses."""
@@ -630,14 +1084,9 @@ class GameActivityService:
         ]
 
     def games_dto(self) -> list[dict[str, Any]]:
-        """Return per-game summary rows."""
+        """Return per-game summary rows for configured sources only."""
         now = int(self.clock())
-        game_ids = list(
-            dict.fromkeys(
-                [source.game_id for source in self.sources]
-                + list(self.snapshots.keys()),
-            ),
-        )
+        game_ids = list(dict.fromkeys(source.game_id for source in self.sources))
         result = []
         for game_id in game_ids:
             activities = [
@@ -652,15 +1101,23 @@ class GameActivityService:
                 in {"active", "ending_soon"}
             )
             snapshot = self.snapshots.get(game_id) or {}
+            game_sources = [
+                source for source in self.sources if source.game_id == game_id
+            ]
             result.append(
                 {
                     "game_id": game_id,
                     "name": GAME_NAMES.get(game_id)
-                    or str(snapshot.get("game_name") or game_id),
+                    or next(
+                        (
+                            source.game_name
+                            for source in game_sources
+                            if source.game_name
+                        ),
+                        str(snapshot.get("game_name") or game_id),
+                    ),
                     "enabled_sources": sum(
-                        1
-                        for source in self.sources
-                        if source.game_id == game_id and source.enabled
+                        1 for source in game_sources if source.enabled
                     ),
                     "activity_count": len(activities),
                     "active_count": active,
@@ -755,6 +1212,7 @@ class GameActivityService:
             "next_reminder": self._next_reminder(),
             "poll_seconds": self.config["poll_seconds"],
             "show_timezone": self.config["show_timezone"],
+            "per_game_messages": self.per_game_messages,
         }
 
     def _pending_reminders(self) -> int:
@@ -831,8 +1289,15 @@ class GameActivityService:
                         "last_error": str(job.get("last_error") or ""),
                     },
                 )
+        if self._db_ready:
+            try:
+                rules = self.db.list_subscriptions()
+            except sqlite3.Error:
+                rules = self.subscription_rules
+        else:
+            rules = self.subscription_rules
         subscription_count = len(
-            {umo for umos in self.subscriptions.values() for umo in umos},
+            {str(row.get("umo") or "") for row in rules if row.get("umo")},
         )
         return {
             "schema_version": SCHEMA_VERSION,
@@ -859,7 +1324,7 @@ class GameActivityService:
         return {
             "schema_version": SCHEMA_VERSION,
             "status": "degraded" if degraded else "ok",
-            "version": "0.1.0",
+            "version": PLUGIN_VERSION,
             "uptime_seconds": max(0, int(self.clock()) - self._started_at)
             if self._started_at
             else 0,
@@ -868,13 +1333,194 @@ class GameActivityService:
             "last_sync_at": self.last_sync_at,
         }
 
-    # -- subscriptions -----------------------------------------------------
+    # -- admin / subscriptions ---------------------------------------------
+
+    def resolve_game(self, arg: str) -> str | None:
+        """Resolve a game id, official name or admin alias.
+
+        Args:
+            arg: Raw game argument from a command or the dashboard.
+
+        Returns:
+            The canonical game id, or ``None`` for an empty argument.
+
+        Raises:
+            ValueError: With ``unknown_game:<arg>`` when nothing matches.
+        """
+        value = str(arg or "").strip()
+        if not value:
+            return None
+        known = self.known_games()
+        if value in known:
+            return value
+        for game_id, name in GAME_NAMES.items():
+            if value == name and (game_id in known or not known):
+                return game_id
+        lowered = value.casefold()
+        for game_id in known:
+            if game_id.casefold() == lowered:
+                return game_id
+        alias_game = self.aliases.get(lowered)
+        if alias_game:
+            return alias_game
+        raise ValueError(f"unknown_game:{value}")
+
+    def alias_rows(self) -> list[dict[str, Any]]:
+        """Return every alias row."""
+        self._ensure_db_ready()
+        return self.db.list_aliases()
+
+    def add_aliases(self, game_id: str, aliases: Any) -> list[dict[str, Any]]:
+        """Create aliases for one game, updating the resolution cache."""
+        self._ensure_db_ready()
+        rows = self.db.add_aliases(
+            game_id,
+            aliases,
+            reserved=set(GAME_NAMES.values()),
+            known_games=self.known_games(),
+        )
+        self._load_alias_cache()
+        return rows
+
+    def update_alias(self, alias_id: int, alias: str) -> dict[str, Any] | None:
+        """Update one alias, returning ``None`` when the row is absent."""
+        self._ensure_db_ready()
+        row = self.db.update_alias(
+            int(alias_id),
+            alias,
+            reserved=set(GAME_NAMES.values()),
+            known_games=self.known_games(),
+        )
+        self._load_alias_cache()
+        return row
+
+    def delete_alias(self, alias_id: int) -> bool:
+        """Delete one alias row."""
+        self._ensure_db_ready()
+        removed = self.db.delete_alias(int(alias_id))
+        self._load_alias_cache()
+        return removed
+
+    def subscribed_games(self, umo: str) -> list[str]:
+        """Return the sorted game ids one session is subscribed to."""
+        return sorted(
+            {
+                str(row.get("game_id") or "")
+                for row in self.subscription_rules
+                if row.get("umo") == umo and row.get("game_id")
+            },
+        )
+
+    def subscriptions_by_game(self) -> dict[str, list[str]]:
+        """Return a copy of the ``game_id -> [umo]`` mapping for the engine."""
+        return {
+            game_id: list(subscribers)
+            for game_id, subscribers in self.subscriptions.items()
+        }
+
+    def add_subscriptions(self, umo: str, game_ids: Any) -> list[dict[str, Any]]:
+        """Subscribe one session to games (idempotent)."""
+        self._ensure_db_ready()
+        rows = self.db.add_subscriptions(
+            umo,
+            game_ids,
+            known_games=self.known_games(),
+        )
+        self._load_subscription_cache()
+        return rows
+
+    def remove_subscription(self, subscription_id: int) -> bool:
+        """Delete one subscription rule."""
+        self._ensure_db_ready()
+        removed = self.db.remove_subscription(int(subscription_id))
+        self._load_subscription_cache()
+        return removed
+
+    def clear_session(self, umo: str) -> int:
+        """Delete every subscription rule of one session."""
+        self._ensure_db_ready()
+        removed = self.db.clear_session(umo)
+        self._load_subscription_cache()
+        return removed
+
+    def _games_meta(self) -> list[dict[str, Any]]:
+        """Return the configured games with their source counts."""
+        rows = []
+        for game_id in dict.fromkeys(source.game_id for source in self.sources):
+            game_sources = [
+                source for source in self.sources if source.game_id == game_id
+            ]
+            rows.append(
+                {
+                    "game_id": game_id,
+                    "name": GAME_NAMES.get(game_id)
+                    or next(
+                        (
+                            source.game_name
+                            for source in game_sources
+                            if source.game_name
+                        ),
+                        game_id,
+                    ),
+                    "source_count": len(game_sources),
+                    "enabled_source_count": sum(
+                        1 for source in game_sources if source.enabled
+                    ),
+                },
+            )
+        return rows
+
+    def admin_bootstrap(self) -> dict[str, Any]:
+        """Return the complete admin payload for the dashboard manage tab."""
+        self._ensure_db_ready()
+        sessions: dict[str, dict[str, Any]] = {}
+        for row in self.db.list_subscriptions():
+            umo = str(row.get("umo") or "")
+            if not umo:
+                continue
+            entry = sessions.setdefault(umo, {"umo": umo, "rules": []})
+            game_id = str(row.get("game_id") or "")
+            entry["rules"].append(
+                {
+                    "id": int(row.get("id") or 0),
+                    "game_id": game_id,
+                    "game_name": GAME_NAMES.get(game_id, game_id),
+                    "created_at": int(row.get("created_at") or 0),
+                },
+            )
+        aliases = [
+            {
+                "id": int(row.get("id") or 0),
+                "game_id": str(row.get("game_id") or ""),
+                "alias": str(row.get("alias") or ""),
+                "created_at": int(row.get("created_at") or 0),
+            }
+            for row in self.db.list_aliases()
+        ]
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "sessions": list(sessions.values()),
+            "aliases": aliases,
+            "games": self._games_meta(),
+            "settings": self.settings_dto(),
+        }
+
+    def admin_dto(self) -> dict[str, Any]:
+        """Alias for :meth:`admin_bootstrap` kept for older callers."""
+        return self.admin_bootstrap()
+
+    # -- compatibility subscription helpers --------------------------------
 
     def subscribe(self, umo: str, game_id: str) -> None:
-        """Subscribe one session to reminders for a game."""
+        """Subscribe one session to reminders for a game (legacy command helper)."""
         subscribers = self.subscriptions.setdefault(game_id, [])
         if umo not in subscribers:
             subscribers.append(umo)
+        try:
+            self._ensure_db_ready()
+            self.db.add_subscriptions(umo, [game_id], known_games=self.known_games())
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            self.logger.debug("Legacy subscribe not persisted: %s", exc)
 
     def unsubscribe(self, umo: str, game_id: str | None = None) -> int:
         """Remove a session subscription; return the number of removed entries."""
@@ -888,11 +1534,22 @@ class GameActivityService:
         self.subscriptions = {
             game: umos for game, umos in self.subscriptions.items() if umos
         }
+        try:
+            self._ensure_db_ready()
+            if game_id is None:
+                self.db.clear_session(umo)
+            else:
+                for row in self.db.list_subscriptions():
+                    if row.get("umo") == umo and row.get("game_id") == game_id:
+                        self.db.remove_subscription(int(row.get("id") or 0))
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            self.logger.debug("Legacy unsubscribe not persisted: %s", exc)
         return removed
 
     async def persist_subscriptions(self) -> None:
-        """Persist the current subscription map."""
-        await self._save_subscriptions()
+        """Reload the subscription cache; SQLite is the source of truth now."""
+        if self._db_ready:
+            self._load_subscription_cache()
 
     def _epoch_to_iso(self, epoch: int, source_id: str) -> str:
         if epoch <= 0:

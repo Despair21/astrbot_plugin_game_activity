@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 VIEW_DIR = Path(__file__).resolve().parent.parent / "views" / "activity"
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 INDEX = VIEW_DIR / "index.html"
 APP = VIEW_DIR / "app.js"
+ADMIN = VIEW_DIR / "admin.js"
 STYLE = VIEW_DIR / "style.css"
-I18N_ZH = VIEW_DIR.parent.parent / ".astrbot-plugin" / "i18n" / "zh-CN.json"
+I18N_DIR = VIEW_DIR.parent.parent / ".astrbot-plugin" / "i18n"
+I18N_ZH = I18N_DIR / "zh-CN.json"
+I18N_EN = I18N_DIR / "en-US.json"
+CONF_SCHEMA = PLUGIN_ROOT / "_conf_schema.json"
 
 
 def test_icons_are_inline_not_an_external_sprite() -> None:
@@ -70,8 +76,8 @@ def test_reminder_status_note_catch_up_and_toggle() -> None:
 
 def test_reminder_details_collapse_by_default() -> None:
     app = APP.read_text(encoding="utf-8")
-    assert 'if (!state.reminders.expanded.has(job.key)) row.hidden = true;' in app
-    assert 'if (!state.reminders.expanded.has(job.key)) panel.hidden = true;' in app
+    assert "if (!state.reminders.expanded.has(job.key)) row.hidden = true;" in app
+    assert "if (!state.reminders.expanded.has(job.key)) panel.hidden = true;" in app
     assert "onRemindersPanelClick" in app
     assert '"aria-controls": "reminder-details-" + index' in app
 
@@ -83,3 +89,184 @@ def test_time_zone_name_is_conditional() -> None:
     assert 'minute: "2-digit", timeZoneName' not in app
     lines = [line.strip() for line in app.splitlines() if "timeZoneName" in line]
     assert lines == ['if (state.showTimezone) options.timeZoneName = "short";']
+
+
+# -- manage tab static guards ---------------------------------------------
+
+
+def test_manage_tab_is_wired_into_html_and_app() -> None:
+    index = INDEX.read_text(encoding="utf-8")
+    app = APP.read_text(encoding="utf-8")
+    for marker in (
+        'id="tab-manage"',
+        'data-tab="manage"',
+        'id="panel-manage"',
+        'aria-controls="panel-manage"',
+        'id="admin-dialog"',
+        'id="admin-dialog-body"',
+        'id="admin-dialog-title"',
+        'id="admin-dialog-close"',
+    ):
+        assert marker in index, marker
+    assert 'import { createAdminPanel } from "./admin.js";' in app
+    assert (
+        'const TABS = ["overview", "activities", "sources", "reminders", "manage"];'
+        in app
+    )
+    assert 'if (tab === "manage") return adminPanel.load();' in app
+    assert 'if (tab === "manage") return adminPanel.hasData();' in app
+    assert "adminPanel.render();" in app
+    assert "adminPanel.bind();" in app
+    assert 'panel: () => panelEl("manage")' in app
+    assert (
+        'renderSkeletonPanel(target, target === "sources" ? 5 : target === "manage" ? 6 : 4)'
+        in app
+    )
+    # Existing tabs stay intact.
+    for tab in ("overview", "activities", "sources", "reminders"):
+        assert f'data-tab="{tab}"' in index
+        assert f'id="tab-{tab}"' in index
+
+
+def test_admin_module_exports_panel_and_uses_shared_helpers() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    assert "export function createAdminPanel(ctx)" in admin
+    for helper in ("el", "t", "fmt", "apiGet", "apiPost", "openConfirm"):
+        assert f"const {helper} = ctx" in admin, helper
+    assert "ctx.renderSkeletonPanel" in admin
+    assert "ctx.panel()" in admin
+    for endpoint in (
+        "admin/bootstrap",
+        "admin/subscriptions",
+        "admin/subscriptions/remove",
+        "admin/subscriptions/clear",
+        "admin/aliases",
+        "admin/aliases/update",
+        "admin/aliases/delete",
+        "admin/settings",
+    ):
+        assert f'"{endpoint}"' in admin, endpoint
+    assert "return { bind, load, render, hasData };" in admin
+
+
+def test_admin_module_has_no_html_injection_or_external_deps() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    for forbidden in (
+        "innerHTML",
+        "insertAdjacentHTML",
+        "outerHTML",
+        "document.write",
+        "eval(",
+    ):
+        assert forbidden not in admin, forbidden
+    assert "\nimport " not in admin
+    assert "require(" not in admin
+    assert "textContent" in admin
+
+
+def test_admin_ui_markers_for_each_section() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    for marker in (
+        "data-admin-session-search",
+        "data-admin-add-sub",
+        "data-admin-clear-session",
+        "data-admin-remove-rule",
+        "data-admin-alias-add",
+        "data-admin-alias-edit",
+        "data-admin-alias-delete",
+        "data-admin-source-add",
+        "data-admin-source-edit",
+        "data-admin-source-delete",
+        "data-admin-reminder-save",
+        "data-admin-output-save",
+        "data-admin-retry",
+        'role: "alert"',
+    ):
+        assert marker in admin, marker
+    assert "manage.sessions.drawerTitle" in admin
+    assert "manage.sources.drawerAddTitle" in admin
+    assert "manage.reminder.save" in admin
+    assert "manage.output.save" in admin
+
+
+def test_admin_alias_batch_separators() -> None:
+    admin = ADMIN.read_text(encoding="utf-8")
+    assert ".split(/[,，、\\n\\r]+/)" in admin
+    assert "manage.aliases.batchHint" in admin
+
+
+def test_manage_i18n_keys_exist_in_both_locales() -> None:
+    required = (
+        ("views", "activity", "tabs", "manage"),
+        ("views", "activity", "manage", "sessions", "title"),
+        ("views", "activity", "manage", "sessions", "add"),
+        ("views", "activity", "manage", "aliases", "title"),
+        ("views", "activity", "manage", "aliases", "batchHint"),
+        ("views", "activity", "manage", "sources", "title"),
+        ("views", "activity", "manage", "sources", "jsonError"),
+        ("views", "activity", "manage", "reminder", "title"),
+        ("views", "activity", "manage", "reminder", "days"),
+        ("views", "activity", "manage", "output", "title"),
+        ("views", "activity", "manage", "output", "perGame"),
+        ("views", "activity", "manage", "errors", "duplicate_alias"),
+        ("views", "activity", "manage", "errors", "source_invalid"),
+        ("views", "activity", "manage", "auth", "title"),
+    )
+    payloads = {}
+    for locale, path in (("zh-CN", I18N_ZH), ("en-US", I18N_EN)):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payloads[locale] = payload
+        for keys in required:
+            node = payload
+            for key in keys:
+                assert isinstance(node, dict) and key in node, (locale, keys)
+                node = node[key]
+            assert isinstance(node, str) and node.strip(), (locale, keys)
+    zh_manage = payloads["zh-CN"]["views"]["activity"]["manage"]
+    en_manage = payloads["en-US"]["views"]["activity"]["manage"]
+    assert zh_manage["sessions"]["title"] != en_manage["sessions"]["title"]
+
+
+def test_conf_schema_drops_sources_and_reminder_sections() -> None:
+    schema = json.loads(CONF_SCHEMA.read_text(encoding="utf-8"))
+    assert set(schema) == {"general", "view", "advanced"}
+    for section in ("sources", "reminder"):
+        assert section not in schema
+    for locale, path in (("zh-CN", I18N_ZH), ("en-US", I18N_EN)):
+        i18n = json.loads(path.read_text(encoding="utf-8"))
+        assert set(i18n["config"]) == set(schema), locale
+    assert set(schema["view"]["items"]) >= {
+        "show_timezone",
+        "show_covers",
+        "poll_seconds",
+    }
+    assert "show_timezone" in schema["view"]["items"]
+
+
+def test_manage_styles_are_present_and_responsive() -> None:
+    style = STYLE.read_text(encoding="utf-8")
+    for selector in (
+        ".c-admin__section",
+        ".c-admin__head",
+        ".c-admin-stat",
+        ".c-session",
+        ".c-session.is-active",
+        ".c-aliaschip",
+        ".c-admin-source",
+        ".c-admin-tag",
+        ".c-admin__inline-error",
+        ".c-admin-sessions__grid",
+    ):
+        assert selector in style, selector
+    assert "@media (min-width: 900px)" in style
+    assert (
+        ".c-admin-sessions__grid {\n    grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);"
+        in style
+    )
+
+
+def test_app_module_growth_stays_moderate() -> None:
+    app_lines = APP.read_text(encoding="utf-8").splitlines()
+    assert len(app_lines) < 2250
+    # The admin UI itself lives in admin.js rather than in app.js.
+    assert len(ADMIN.read_text(encoding="utf-8").splitlines()) > 400

@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
-
 from game_activity.reminders import (
     ReminderEngine,
     compute_fire_at,
@@ -35,6 +34,7 @@ def make_activity(
     source_id: str = "starrail",
     raw_id: str = "a1",
     name: str = "活动",
+    kind: str | None = None,
     end_iso: str = "2026-11-20T03:59:59+08:00",
     removed_at: int | None = None,
 ) -> dict:
@@ -46,7 +46,7 @@ def make_activity(
         "game_id": game_id,
         "name": name,
         "description": "",
-        "kind": None,
+        "kind": kind,
         "start_iso": "2026-11-01T10:00:00+08:00",
         "end_iso": end_iso,
         "start_epoch": int(datetime(2026, 11, 1, 10, 0, tzinfo=TZ).timestamp()),
@@ -67,7 +67,6 @@ def make_config(**overrides) -> dict:
         "remind_time": "00:00",
         "max_grace_hours": 48,
         "max_sends_per_tick": 5,
-        "target_umos": [],
     }
     config.update(overrides)
     return config
@@ -422,11 +421,12 @@ def test_grace_expired_target_is_skipped(data_root) -> None:
     assert target["last_error"] == "grace_expired"
 
 
-def test_no_targets_skips_job_without_sending(data_root) -> None:
+def test_no_subscriptions_skips_job_without_sending(data_root) -> None:
     engine, store = make_engine(data_root)
     sender = Sender()
-    tick(engine, [make_activity()], {}, sender=sender)
+    stats = tick(engine, [make_activity()], {}, sender=sender)
     assert sender.calls == []
+    assert stats["sent"] == 0
     job = next(iter(jobs_of(store).values()))
     assert job["status"] == "skipped"
     assert job["last_error"] == "no_targets"
@@ -455,24 +455,125 @@ def test_max_sends_per_tick_defers_remaining_targets(data_root) -> None:
     assert [umo for umo, _ in sender2.calls] == ["umo_b"]
 
 
-def test_fixed_target_umos_are_merged_with_subscriptions(data_root) -> None:
-    engine, _store = make_engine(data_root)
-    sender = Sender()
-    tick(
-        engine,
-        [make_activity()],
-        {"starrail": ["umo_a"]},
-        config=make_config(target_umos=["umo_c", "umo_a"]),
-        sender=sender,
+def test_format_batch_groups_games_and_merges_thresholds() -> None:
+    game_a = make_activity(
+        key="starrail#b1",
+        game_id="starrail",
+        source_id="starrail",
+        raw_id="b1",
+        name="模拟宇宙",
+        end_iso="2026-11-25T04:00:00+08:00",
     )
-    assert [umo for umo, _ in sender.calls] == ["umo_a", "umo_c"]
+    endfield_early = make_activity(
+        key="endfield#a1",
+        game_id="endfield",
+        source_id="endfield",
+        raw_id="a1",
+        name="理智补给",
+        kind="限时活动",
+        end_iso="2026-11-26T04:00:00+08:00",
+    )
+    endfield_late = make_activity(
+        key="endfield#a2",
+        game_id="endfield",
+        source_id="endfield",
+        raw_id="a2",
+        name="星河共我",
+        kind="签到活动",
+        end_iso="2026-11-26T05:59:00+08:00",
+    )
+    by_key = {
+        activity["key"]: activity
+        for activity in (game_a, endfield_early, endfield_late)
+    }
+    jobs = [
+        {"activity_key": "endfield#a2", "threshold_days": 3},
+        {"activity_key": "endfield#a2", "threshold_days": 1},
+        {"activity_key": "endfield#a1", "threshold_days": 1},
+        {"activity_key": "starrail#b1", "threshold_days": 1},
+    ]
+    text = ReminderEngine._format_batch(jobs, by_key)
+    expected = (
+        "活动即将结束提醒：\n"
+        "【崩坏：星穹铁道】\n"
+        "「模拟宇宙」 将于 2026-11-25 04:00 结束（提前 1 天提醒）\n"
+        "【明日方舟：终末地】\n"
+        "「理智补给」限时活动 将于 2026-11-26 04:00 结束（提前 1 天提醒）\n"
+        "「星河共我」签到活动 将于 2026-11-26 05:59 结束（提前 3 天、1 天提醒）"
+    )
+    assert text == expected
+    assert text.count("【明日方舟：终末地】") == 1
+
+
+def test_format_batch_caps_activities_and_appends_hidden_note() -> None:
+    activities = [
+        make_activity(
+            key=f"starrail#a{index}",
+            raw_id=f"a{index}",
+            name=f"活动{index}",
+            end_iso=(
+                datetime(2026, 11, 20, tzinfo=TZ) + timedelta(days=index)
+            ).isoformat(),
+        )
+        for index in range(12)
+    ]
+    by_key = {activity["key"]: activity for activity in activities}
+    jobs = [
+        {"activity_key": activity["key"], "threshold_days": 1}
+        for activity in activities
+    ]
+    text = ReminderEngine._format_batch(jobs, by_key)
+    assert text.count("结束（提前 1 天提醒）") == 10
+    assert "另有 2 条活动提醒未显示，请使用 /活动列表 查看。" in text
+    assert "「活动11」" not in text
+
+
+def test_migrated_job_targets_keep_delivering(data_root) -> None:
+    engine, store = make_engine(data_root)
+    store.save_state(
+        "reminders",
+        {
+            "schema_version": 2,
+            "items": {
+                "starrail#a1#1": {
+                    "key": "starrail#a1#1",
+                    "game_id": "starrail",
+                    "source_id": "starrail",
+                    "raw_id": "a1",
+                    "activity_key": "starrail#a1",
+                    "threshold_days": 1,
+                    "fire_at_epoch": NOW - 60,
+                    "status": "pending",
+                    "attempts": 0,
+                    "last_error": "",
+                    "sent_at": None,
+                    "targets": {
+                        "umo_legacy": {
+                            "status": "pending",
+                            "attempts": 0,
+                            "last_error": "",
+                            "next_attempt_at": 0,
+                            "sent_at": None,
+                        },
+                    },
+                },
+            },
+        },
+    )
+    sender = Sender()
+    stats = tick(engine, [make_activity()], {}, sender=sender)
+    assert [umo for umo, _ in sender.calls] == ["umo_legacy"]
+    assert stats["sent"] == 1
+    assert sender.calls[0][1].startswith("活动即将结束提醒")
 
 
 def test_activity_ended_before_due_is_skipped(data_root) -> None:
     engine, store = make_engine(data_root)
     sender = Sender()
     config = make_config(remind_time="23:59")
-    tick(engine, [make_activity()], {"starrail": ["umo_a"]}, config=config, sender=sender)
+    tick(
+        engine, [make_activity()], {"starrail": ["umo_a"]}, config=config, sender=sender
+    )
     assert sender.calls == []
     tick(
         engine,

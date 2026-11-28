@@ -23,107 +23,6 @@
         "description": "尝试将长结果渲染为图片"
       }
     },
-    "sources": {
-      "description": "活动源列表",
-      "hint": "留空表示启用 6 个内置源；条目按 priority 升序决定主源",
-      "templates": {
-        "preset": {
-          "name": "内置源",
-          "hint": "选择游戏并可覆盖内置 URL",
-          "game": {
-            "description": "游戏",
-            "labels": ["原神", "崩坏：星穹铁道", "绝区零", "明日方舟", "明日方舟：终末地", "鸣潮"]
-          },
-          "enabled": {
-            "description": "启用该源"
-          },
-          "priority": {
-            "description": "主源优先级（越小越优先）"
-          },
-          "url": {
-            "description": "覆盖 URL（空则用内置）"
-          },
-          "adapter": {
-            "description": "适配器"
-          },
-          "timezone": {
-            "description": "源时区"
-          }
-        },
-        "generic": {
-          "name": "自定义 JSON 源",
-          "hint": "用点号路径映射字段；不支持数组下标",
-          "source_id": {
-            "description": "源标识（唯一，小写）"
-          },
-          "game_name": {
-            "description": "游戏名（用于生成 game_id）"
-          },
-          "url": {
-            "description": "JSON URL"
-          },
-          "adapter": {
-            "description": "适配器"
-          },
-          "priority": {
-            "description": "主源优先级"
-          },
-          "timezone": {
-            "description": "源时区"
-          },
-          "map_activities": {
-            "description": "活动数组路径"
-          },
-          "map_name": {
-            "description": "名称路径"
-          },
-          "map_description": {
-            "description": "描述路径"
-          },
-          "map_start": {
-            "description": "开始时间路径"
-          },
-          "map_end": {
-            "description": "结束时间路径"
-          },
-          "map_cover": {
-            "description": "封面路径"
-          },
-          "map_kind": {
-            "description": "类别路径（可空）"
-          },
-          "map_version": {
-            "description": "版本号路径（可空）"
-          },
-          "map_version_name": {
-            "description": "版本名路径（可空）"
-          }
-        }
-      }
-    },
-    "reminder": {
-      "description": "提醒设置",
-      "enabled": {
-        "description": "启用结束前提醒"
-      },
-      "remind_days_before": {
-        "description": "提前天数（逗号分隔）",
-        "hint": "如 3,1 表示结束前 3 天与 1 天各提醒一次"
-      },
-      "remind_time": {
-        "description": "提醒时刻（HH:MM，源时区）"
-      },
-      "max_grace_hours": {
-        "description": "补发窗口（小时，0=不补发）"
-      },
-      "target_umos": {
-        "description": "固定提醒会话",
-        "hint": "留空则使用 /活动 订阅 记录的会话"
-      },
-      "max_sends_per_tick": {
-        "description": "每轮最多发送会话数"
-      }
-    },
     "view": {
       "description": "视图设置",
       "default_game": {
@@ -160,7 +59,8 @@
         "overview": "总览",
         "activities": "活动",
         "sources": "数据源",
-        "reminders": "提醒"
+        "reminders": "提醒",
+        "manage": "管理"
       },
       "common": {
         "refresh": "刷新",
@@ -382,6 +282,159 @@
         "empty": {
           "title": "暂无提醒任务",
           "body": "为活动配置提醒后，任务会显示在这里。"
+        }
+      },
+      "manage": {
+        "working": "处理中…",
+        "retry": "重试",
+        "loadFailedTitle": "管理数据加载失败",
+        "auth": {
+          "title": "需要管理员权限",
+          "body": "请以管理员身份登录 AstrBot WebUI 后重试。"
+        },
+        "stats": {
+          "sessions": "订阅会话",
+          "rules": "订阅规则",
+          "games": "已订阅游戏"
+        },
+        "sessions": {
+          "title": "会话订阅",
+          "hint": "管理每个会话订阅的游戏；提醒仅发送给已订阅会话。",
+          "searchLabel": "搜索会话",
+          "searchPlaceholder": "筛选 UMO 或游戏",
+          "empty": "暂无订阅会话",
+          "noMatch": "没有匹配的会话",
+          "emptyBody": "添加订阅后，提醒会发送到对应会话。",
+          "selectHint": "选择左侧会话查看订阅规则。",
+          "ruleCount": "{count} 条规则",
+          "noRules": "该会话没有订阅规则。",
+          "table": {
+            "game": "游戏",
+            "created": "订阅时间",
+            "actions": "操作"
+          },
+          "add": "添加订阅",
+          "remove": "移除",
+          "removeAria": "移除 {game} 订阅",
+          "clear": "清空会话",
+          "clearConfirmTitle": "清空该会话的订阅？",
+          "clearConfirmBody": "将移除 {umo} 的全部 {count} 条订阅规则。",
+          "removeConfirmTitle": "移除该订阅？",
+          "removeConfirmBody": "将取消 {game} 在该会话的提醒订阅。",
+          "added": "已添加 {count} 条订阅",
+          "removed": "已移除订阅",
+          "cleared": "已清空该会话的订阅",
+          "drawerTitle": "添加会话订阅",
+          "umo": "会话 UMO",
+          "umoHint": "格式：平台:消息类型:会话 ID，例如 aiocqhttp:GroupMessage:123456",
+          "umoPlaceholder": "platform:type:session",
+          "games": "订阅游戏",
+          "gamesHint": "可多选；已订阅的游戏不会重复添加。",
+          "noGames": "没有可用游戏",
+          "selectGames": "请选择至少一个游戏",
+          "invalidUmo": "UMO 格式不正确，应为三段冒号分隔。",
+          "submit": "添加订阅"
+        },
+        "aliases": {
+          "title": "游戏缩写",
+          "hint": "为游戏添加可识别的缩写；多个缩写用逗号、顿号或换行分隔。",
+          "emptyBody": "配置活动源后即可添加游戏缩写。",
+          "addPlaceholder": "输入缩写，如：星铁，崩铁",
+          "addAria": "为 {game} 添加缩写",
+          "add": "添加",
+          "edit": "编辑",
+          "editAria": "编辑缩写 {alias}",
+          "delete": "删除",
+          "deleteAria": "删除缩写 {alias}",
+          "save": "保存",
+          "cancel": "取消",
+          "noAliases": "暂无缩写",
+          "count": "{count} 个缩写",
+          "sourceCount": "{count} 个活动源",
+          "batchHint": "支持 , ， 、 与换行批量添加",
+          "invalidAlias": "缩写不能为空、不能含空格，且最多 32 个字符。",
+          "deleteConfirmTitle": "删除缩写？",
+          "deleteConfirmBody": "将从 {game} 删除缩写“{alias}”。",
+          "added": "已添加 {count} 个缩写",
+          "updated": "已更新缩写",
+          "deleted": "已删除缩写"
+        },
+        "sources": {
+          "title": "活动源",
+          "hint": "活动源决定同步哪些游戏；保存后可能自动触发一次同步。",
+          "emptyBody": "添加内置或自定义 JSON 活动源。",
+          "add": "添加活动源",
+          "edit": "编辑",
+          "delete": "删除",
+          "save": "保存活动源",
+          "saved": "活动源已保存，可能正在同步",
+          "preset": "内置源",
+          "custom": "自定义 JSON",
+          "type": "源类型",
+          "sourceId": "源标识",
+          "gameName": "游戏名",
+          "game": "游戏",
+          "priority": "优先级",
+          "url": "URL",
+          "urlHint": "留空使用内置地址。",
+          "adapter": "适配器",
+          "timezone": "时区",
+          "enabled": "启用中",
+          "disabled": "已禁用",
+          "enabledField": "启用该源",
+          "builtinUrl": "内置地址",
+          "warnings": "活动源提示：{message}",
+          "drawerAddTitle": "添加活动源",
+          "drawerEditTitle": "编辑活动源",
+          "json": "JSON 配置",
+          "jsonHint": "粘贴一个 JSON 对象；字段含义见 README。",
+          "jsonError": "JSON 解析失败：{message}",
+          "jsonObject": "JSON 必须是一个对象。",
+          "invalidPriority": "优先级需为 0-999 的整数。",
+          "invalidGame": "请选择游戏。",
+          "deleteConfirmTitle": "删除活动源？",
+          "deleteConfirmBody": "将删除 {name}；保存后可能触发同步。"
+        },
+        "reminder": {
+          "title": "提醒设置",
+          "hint": "活动结束前按设定天数与时刻提醒订阅会话。",
+          "enabled": "启用提醒",
+          "days": "提前天数",
+          "daysPlaceholder": "3,1",
+          "daysHint": "逗号分隔，如 3,1 表示结束前 3 天与 1 天各提醒一次。",
+          "time": "提醒时刻",
+          "timeHint": "HH:MM，按活动源时区。",
+          "grace": "补发窗口（小时）",
+          "maxSends": "每轮最多发送会话数",
+          "save": "保存提醒设置",
+          "saved": "提醒设置已保存",
+          "invalidDays": "提前天数需为逗号分隔的正整数。",
+          "invalidTime": "提醒时刻格式应为 HH:MM。",
+          "invalidGrace": "补发窗口需为 0-168 的整数。",
+          "invalidMaxSends": "每轮发送会话数需为 1-20 的整数。"
+        },
+        "output": {
+          "title": "指令输出",
+          "hint": "控制 /活动 指令的合并方式。",
+          "perGame": "按游戏分条发送",
+          "perGameHint": "开启后每个订阅游戏单独一条消息；关闭时合并为一个气泡。",
+          "save": "保存输出设置",
+          "saved": "指令输出设置已保存"
+        },
+        "errors": {
+          "invalid_parameter": "请求参数不合法。",
+          "invalid_umo": "会话 UMO 格式不正确。",
+          "unknown_game": "未知游戏：{value}",
+          "invalid_alias": "缩写格式不正确。",
+          "alias_reserved": "缩写与游戏名冲突。",
+          "duplicate_alias": "缩写已存在。",
+          "settings_section_invalid": "未知的设置分区。",
+          "settings_invalid": "设置值不合法。",
+          "source_invalid": "活动源配置不合法：{value}",
+          "not_found": "记录不存在，列表已刷新。",
+          "internal_error": "服务暂时不可用，请稍后重试。",
+          "unauthorized": "需要管理员权限。",
+          "unknown": "操作失败：{message}"
         }
       },
       "errors": {

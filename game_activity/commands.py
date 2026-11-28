@@ -201,14 +201,76 @@ def render_sync_result(result: dict[str, Any]) -> str:
     )
 
 
+NO_SUBSCRIPTION_TEXT = (
+    "当前会话尚未订阅任何游戏，订阅由管理员在 Dashboard「管理」中配置。"
+)
+
+
+def count_statuses(activities: list[dict[str, Any]]) -> dict[str, int]:
+    """Count ``active``, ``ending_soon`` and ``ended`` activities.
+
+    Args:
+        activities: Display DTOs whose status was already derived.
+
+    Returns:
+        Mutually exclusive counts keyed by status; zero entries are included.
+    """
+    counts = {"active": 0, "ending_soon": 0, "ended": 0}
+    for activity in activities:
+        status = str(activity.get("status") or "")
+        if status in counts:
+            counts[status] += 1
+    return counts
+
+
+def render_today_summary(rows: list[tuple[str, int]]) -> str:
+    """Render the subscribed-games summary used by ``/活动今日``.
+
+    Args:
+        rows: ``(game_id, count)`` pairs in display order.
+
+    Returns:
+        A single-bubble summary including zero counts.
+    """
+    lines = [
+        f"{GAME_NAMES.get(game_id, game_id)}：{count} 个进行中"
+        for game_id, count in rows
+    ]
+    return truncate_text("今日活动（订阅）：\n" + "\n".join(lines))
+
+
+def render_list_summary(rows: list[tuple[str, dict[str, int]]]) -> str:
+    """Render the subscribed-games summary used by ``/活动列表``.
+
+    Args:
+        rows: ``(game_id, counts)`` pairs in display order, where ``counts`` is
+            the mapping returned by :func:`count_statuses`.
+
+    Returns:
+        A single-bubble summary including zero counts.
+    """
+    lines = [
+        f"{GAME_NAMES.get(game_id, game_id)}："
+        f"进行中 {counts.get('active', 0)} · "
+        f"即将结束 {counts.get('ending_soon', 0)} · "
+        f"已结束 {counts.get('ended', 0)}"
+        for game_id, counts in rows
+    ]
+    return truncate_text("活动列表（订阅）：\n" + "\n".join(lines))
+
+
 def render_subscriptions(
     subscriptions: dict[str, list[str]],
     umo: str,
 ) -> str:
-    """Render the games the current session subscribed to."""
+    """Render the games the current session subscribed to.
+
+    Kept for compatibility with older callers; commands no longer expose a
+    subscribe action in chat, so the empty state points at the dashboard.
+    """
     games = [game for game, umos in subscriptions.items() if umo in umos]
     if not games:
-        return "当前会话尚未订阅任何游戏。发送 /活动订阅 <游戏> 开启提醒。"
+        return NO_SUBSCRIPTION_TEXT
     names = [GAME_NAMES.get(game, game) for game in games]
     return "当前会话订阅：" + "、".join(names)
 
@@ -245,13 +307,12 @@ def render_subscription_change(game_id: str, subscribed: bool) -> str:
 HELP_TEXT = (
     "游戏活动日历指令：\n"
     "/活动 — 查看帮助\n"
-    "/活动列表 <游戏> — 查看活动（游戏可选）\n"
-    "/活动今日 <游戏> — 今日与 24 小时内开始的活动\n"
+    "/活动列表 <游戏> — 查看订阅游戏的活动（游戏可选）\n"
+    "/活动今日 <游戏> — 查看订阅游戏今日仍开启的活动\n"
     "/活动详情 <名称或ID> — 查看活动详情\n"
     "/活动状态 — 同步状态与数据源健康\n"
     "/活动同步 <游戏> — 手动同步（管理员）\n"
-    "/活动订阅 <游戏> — 订阅/查看结束提醒\n"
-    "/活动取消订阅 <游戏> — 取消提醒订阅"
+    "订阅由管理员在 Dashboard「管理」中配置。"
 )
 
 
