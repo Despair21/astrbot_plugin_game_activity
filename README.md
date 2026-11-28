@@ -33,7 +33,7 @@
 
 ## 配置
 
-配置项位于 WebUI 插件配置页（`_conf_schema.json`），只保留运行级选项；活动源、提醒计划、订阅与指令输出已迁入 Dashboard「管理」页。
+配置项位于 WebUI 插件配置页（`_conf_schema.json`），只保留可见的运行级选项；活动源、提醒计划、订阅与指令输出已迁入 Dashboard「管理」页。旧的 `sources`/`reminder` 段为兼容升级仍保留在 schema 中，但标记为隐藏，不再在配置页显示。
 
 | 分组 | 关键项 | 默认 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@
 | `view` | `default_game`、`poll_seconds`、`show_covers`、`show_timezone` | 空、30 秒、开启、关闭 |
 | `advanced` | `retention_days`、`allow_insecure_http`、`http_user_agent` | 7 天、关闭、插件 UA |
 
-- Dashboard「管理」页可编辑：活动源（6 个内置源 + 自定义 JSON 源）、提醒计划、会话订阅、游戏缩写、逐游戏指令输出。旧配置中的 `sources`/`reminder`/`target_umos` 在升级后首次启动时自动迁移到 `state/settings.json` 与 SQLite，随后以管理页为准。
+- Dashboard「管理」页可编辑：活动源（6 个内置源 + 自定义 JSON 源）、提醒计划、会话订阅、游戏缩写、逐游戏指令输出。旧配置中的 `sources`/`reminder`/`target_umos` 在升级后首次启动时自动迁移到 `state/settings.json` 与 SQLite；`_conf_schema.json` 保留这两个旧段并标记 `invisible`，让 AstrBot 在升级时先保留旧值再迁移，随后以管理页为准。
 - 自定义 JSON 源使用点号路径映射（`map_activities` / `map_name` / `map_start` / `map_end` 必填），不支持数组下标；非法源保存会被整体拒绝。
 - 视图时间默认只显示本地时间、不附带时区（如 `GMT+8`）；`view.show_timezone=true` 后，最后同步、统计更新时间、活动起止、数据源同步时间、提醒触发/发送时间与缓存时间文案会统一附带时区。
 - `general.enabled=false` 可关闭自动同步，仅用手动同步。管理页保存活动源后会自动触发一次同步，删除源不会删除历史快照文件。

@@ -40,8 +40,11 @@ All notable changes to this plugin are documented here. The format follows
   thresholds for one activity are merged into a single
   `（提前 3 天、1 天提醒）` annotation.
 - Activity source, reminder and output settings moved out of the plugin config
-  page into the dashboard management tab; `_conf_schema.json` keeps only
-  `general`, `view` and `advanced`.
+  page into the dashboard management tab; `_conf_schema.json` keeps the legacy
+  `sources`/`reminder` sections marked `invisible` so AstrBot does not delete
+  their values during an in-place upgrade, then migrates them into
+  `state/settings.json`/SQLite. Visible sections are `general`, `view` and
+  `advanced`.
 - Game argument resolution accepts admin-configured aliases in addition to the
   canonical id and official name.
 - Reminder delivery targets now come from the SQLite subscription store instead

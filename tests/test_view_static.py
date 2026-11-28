@@ -227,14 +227,14 @@ def test_manage_i18n_keys_exist_in_both_locales() -> None:
     assert zh_manage["sessions"]["title"] != en_manage["sessions"]["title"]
 
 
-def test_conf_schema_drops_sources_and_reminder_sections() -> None:
+def test_conf_schema_hides_legacy_sections_but_keeps_them_for_migration() -> None:
     schema = json.loads(CONF_SCHEMA.read_text(encoding="utf-8"))
-    assert set(schema) == {"general", "view", "advanced"}
+    assert set(schema) == {"general", "sources", "reminder", "view", "advanced"}
     for section in ("sources", "reminder"):
-        assert section not in schema
+        assert schema[section]["invisible"] is True
     for locale, path in (("zh-CN", I18N_ZH), ("en-US", I18N_EN)):
         i18n = json.loads(path.read_text(encoding="utf-8"))
-        assert set(i18n["config"]) == set(schema), locale
+        assert {"general", "view", "advanced"} <= set(i18n["config"]), locale
     assert set(schema["view"]["items"]) >= {
         "show_timezone",
         "show_covers",
