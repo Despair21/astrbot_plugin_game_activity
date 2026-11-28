@@ -72,32 +72,49 @@ class GameActivityPlugin(Star):
         return event.plain_result(text)
 
     def _resolve_game(self, game: str) -> str | None:
-        return render.resolve_game(game, self.service.known_games())
+        """Resolve a game argument, including admin configured aliases."""
+        return self.service.resolve_game(game)
 
     # -- commands ----------------------------------------------------------
 
     @filter.command("活动", alias={"activity"})
     async def activity(self, event: AstrMessageEvent):
-        """游戏活动日历：列表、今日、详情、同步、状态、订阅。
+        """游戏活动日历：列表、今日、详情、同步、状态。
         用法：/活动
         """
         return await self._text_result(event, render.HELP_TEXT)
 
     @filter.command("活动列表", alias={"activity_list"})
     async def activity_list(self, event: AstrMessageEvent, game: str = ""):
-        """列出进行中与即将开始的活动。
+        """查看订阅游戏的活动列表（游戏可选）。
         用法：/活动列表 <游戏>
         """
         try:
             game_id = self._resolve_game(game)
-            _total, activities = self.service.activities_dto(
-                game=game_id,
-                limit=200,
-            )
-            yield await self._text_result(
-                event,
-                render.render_list(activities),
-            )
+            subscribed = self.service.subscribed_games(event.unified_msg_origin)
+            if not subscribed or (game_id and game_id not in subscribed):
+                yield event.plain_result(render.NO_SUBSCRIPTION_TEXT)
+                return
+            targets = [game_id] if game_id else subscribed
+            if self.service.per_game_messages:
+                for target in targets:
+                    _total, activities = self.service.activities_dto(
+                        game=target,
+                        limit=200,
+                    )
+                    yield await self._text_result(
+                        event,
+                        render.render_list(activities),
+                    )
+                return
+            rows = []
+            for target in targets:
+                _total, activities = self.service.activities_dto(
+                    game=target,
+                    limit=200,
+                )
+                rows.append((target, render.count_statuses(activities)))
+            yield await self._text_result(event, render.render_list_summary(rows))
         except ValueError:
             yield event.plain_result("未知游戏，请使用 /活动状态 查看可用游戏。")
         except Exception:
@@ -106,19 +123,37 @@ class GameActivityPlugin(Star):
 
     @filter.command("活动今日", alias={"activity_today"})
     async def activity_today(self, event: AstrMessageEvent, game: str = ""):
-        """查看今日进行中与 24 小时内开始的活动。
+        """查看订阅游戏今日仍开启的活动（游戏可选）。
         用法：/活动今日 <游戏>
         """
         try:
             game_id = self._resolve_game(game)
-            _total, activities = self.service.activities_dto(
-                game=game_id,
-                limit=200,
-            )
-            yield await self._text_result(
-                event,
-                render.render_today(activities, int(self.service.clock())),
-            )
+            subscribed = self.service.subscribed_games(event.unified_msg_origin)
+            if not subscribed or (game_id and game_id not in subscribed):
+                yield event.plain_result(render.NO_SUBSCRIPTION_TEXT)
+                return
+            targets = [game_id] if game_id else subscribed
+            now = int(self.service.clock())
+            if self.service.per_game_messages:
+                for target in targets:
+                    _total, activities = self.service.activities_dto(
+                        game=target,
+                        limit=200,
+                    )
+                    yield await self._text_result(
+                        event,
+                        render.render_today(activities, now),
+                    )
+                return
+            rows = []
+            for target in targets:
+                _total, activities = self.service.activities_dto(
+                    game=target,
+                    limit=200,
+                )
+                counts = render.count_statuses(activities)
+                rows.append((target, counts["active"] + counts["ending_soon"]))
+            yield await self._text_result(event, render.render_today_summary(rows))
         except ValueError:
             yield event.plain_result("未知游戏，请使用 /活动状态 查看可用游戏。")
         except Exception:
@@ -197,64 +232,6 @@ class GameActivityPlugin(Star):
         except Exception:
             self.logger.exception("activity status failed")
             yield event.plain_result("查询状态失败，请稍后重试或查看日志。")
-
-    @filter.command("活动订阅", alias={"activity_subscribe"})
-    async def activity_subscribe(self, event: AstrMessageEvent, game: str = ""):
-        """订阅活动结束提醒，或查看当前订阅。
-        用法：/活动订阅 <游戏>
-        """
-        try:
-            umo = event.unified_msg_origin
-            if not game.strip():
-                yield event.plain_result(
-                    render.render_subscriptions(self.service.subscriptions, umo),
-                )
-                return
-            game_id = self._resolve_game(game)
-            if not game_id:
-                yield event.plain_result("请指定要订阅的游戏。")
-                return
-            self.service.subscribe(umo, game_id)
-            await self.service.persist_subscriptions()
-            yield event.plain_result(
-                render.render_subscription_change(game_id, True),
-            )
-        except ValueError:
-            yield event.plain_result("未知游戏，请使用 /活动状态 查看可用游戏。")
-        except Exception:
-            self.logger.exception("activity subscribe failed")
-            yield event.plain_result("订阅失败，请稍后重试或查看日志。")
-
-    @filter.command("活动取消订阅", alias={"activity_unsubscribe"})
-    async def activity_unsubscribe(
-        self,
-        event: AstrMessageEvent,
-        game: str = "",
-    ):
-        """取消本会话的活动结束提醒订阅。
-        用法：/活动取消订阅 <游戏>
-        """
-        try:
-            umo = event.unified_msg_origin
-            game_id: str | None = None
-            if game.strip():
-                game_id = self._resolve_game(game)
-            removed = self.service.unsubscribe(umo, game_id)
-            await self.service.persist_subscriptions()
-            if not removed:
-                yield event.plain_result("当前会话没有可取消的订阅。")
-                return
-            if game_id:
-                yield event.plain_result(
-                    render.render_subscription_change(game_id, False),
-                )
-            else:
-                yield event.plain_result("已取消当前会话的全部活动提醒订阅。")
-        except ValueError:
-            yield event.plain_result("未知游戏，请使用 /活动状态 查看可用游戏。")
-        except Exception:
-            self.logger.exception("activity unsubscribe failed")
-            yield event.plain_result("取消订阅失败，请稍后重试或查看日志。")
 
 
 __all__ = ["GameActivityPlugin", "PLUGIN_NAME"]

@@ -23,107 +23,6 @@
         "description": "Try rendering long results as images"
       }
     },
-    "sources": {
-      "description": "Activity sources",
-      "hint": "Leave empty to enable the 6 built-in sources; entries are ordered by priority to pick the primary source",
-      "templates": {
-        "preset": {
-          "name": "Built-in source",
-          "hint": "Pick a game and optionally override the built-in URL",
-          "game": {
-            "description": "Game",
-            "labels": ["Genshin Impact", "Honkai: Star Rail", "Zenless Zone Zero", "Arknights", "Arknights: Endfield", "Wuthering Waves"]
-          },
-          "enabled": {
-            "description": "Enable this source"
-          },
-          "priority": {
-            "description": "Primary source priority (lower wins)"
-          },
-          "url": {
-            "description": "Override URL (empty uses the built-in one)"
-          },
-          "adapter": {
-            "description": "Adapter"
-          },
-          "timezone": {
-            "description": "Source time zone"
-          }
-        },
-        "generic": {
-          "name": "Custom JSON source",
-          "hint": "Map fields with dot paths; array indexes are not supported",
-          "source_id": {
-            "description": "Source id (unique, lowercase)"
-          },
-          "game_name": {
-            "description": "Game name (used to derive game_id)"
-          },
-          "url": {
-            "description": "JSON URL"
-          },
-          "adapter": {
-            "description": "Adapter"
-          },
-          "priority": {
-            "description": "Primary source priority"
-          },
-          "timezone": {
-            "description": "Source time zone"
-          },
-          "map_activities": {
-            "description": "Activities array path"
-          },
-          "map_name": {
-            "description": "Name path"
-          },
-          "map_description": {
-            "description": "Description path"
-          },
-          "map_start": {
-            "description": "Start time path"
-          },
-          "map_end": {
-            "description": "End time path"
-          },
-          "map_cover": {
-            "description": "Cover path"
-          },
-          "map_kind": {
-            "description": "Kind path (optional)"
-          },
-          "map_version": {
-            "description": "Version path (optional)"
-          },
-          "map_version_name": {
-            "description": "Version name path (optional)"
-          }
-        }
-      }
-    },
-    "reminder": {
-      "description": "Reminder settings",
-      "enabled": {
-        "description": "Enable pre-end reminders"
-      },
-      "remind_days_before": {
-        "description": "Days before the end (comma separated)",
-        "hint": "For example 3,1 reminds 3 days and 1 day before the end"
-      },
-      "remind_time": {
-        "description": "Reminder time (HH:MM, source time zone)"
-      },
-      "max_grace_hours": {
-        "description": "Grace window (hours, 0 = no catch-up)"
-      },
-      "target_umos": {
-        "description": "Fixed reminder sessions",
-        "hint": "Leave empty to use the sessions subscribed via /activity subscribe"
-      },
-      "max_sends_per_tick": {
-        "description": "Max sessions per tick"
-      }
-    },
     "view": {
       "description": "View settings",
       "default_game": {
@@ -137,6 +36,9 @@
       },
       "show_timezone": {
         "description": "Show the time zone after times (e.g. GMT+8)"
+      },
+      "enable_reminder_test": {
+        "description": "Show the “Force-push end reminder” test button on the manage tab"
       }
     },
     "advanced": {
@@ -160,7 +62,8 @@
         "overview": "Overview",
         "activities": "Activities",
         "sources": "Sources",
-        "reminders": "Reminders"
+        "reminders": "Reminders",
+        "manage": "Manage"
       },
       "common": {
         "refresh": "Refresh",
@@ -382,6 +285,177 @@
         "empty": {
           "title": "No reminder jobs",
           "body": "Jobs appear here after reminders are configured for activities."
+        }
+      },
+      "manage": {
+        "working": "Working…",
+        "retry": "Retry",
+        "loadFailedTitle": "Could not load management data",
+        "auth": {
+          "title": "Administrator permission required",
+          "body": "Sign in to AstrBot WebUI as an administrator, then retry."
+        },
+        "stats": {
+          "sessions": "Subscribed sessions",
+          "rules": "Subscription rules",
+          "games": "Subscribed games"
+        },
+        "sessions": {
+          "title": "Session subscriptions",
+          "hint": "Manage the games each session subscribes to; reminders only go to subscribed sessions.",
+          "searchLabel": "Search sessions",
+          "searchPlaceholder": "Filter by UMO or game",
+          "empty": "No subscribed sessions",
+          "noMatch": "No matching sessions",
+          "emptyBody": "Add a subscription and reminders will be sent to that session.",
+          "selectHint": "Select a session on the left to view its rules.",
+          "ruleCount": "{count} rules",
+          "noRules": "This session has no subscription rules.",
+          "table": {
+            "game": "Game",
+            "created": "Subscribed at",
+            "actions": "Actions"
+          },
+          "add": "Add subscription",
+          "remove": "Remove",
+          "removeAria": "Remove the {game} subscription",
+          "clear": "Clear session",
+          "clearConfirmTitle": "Clear this session's subscriptions?",
+          "clearConfirmBody": "All {count} subscription rules for {umo} will be removed.",
+          "removeConfirmTitle": "Remove this subscription?",
+          "removeConfirmBody": "Reminders for {game} will stop for this session.",
+          "added": "Added {count} subscriptions",
+          "removed": "Subscription removed",
+          "cleared": "Session subscriptions cleared",
+          "drawerTitle": "Add session subscription",
+          "umo": "Session UMO",
+          "umoHint": "Format: platform:type:session, e.g. aiocqhttp:GroupMessage:123456",
+          "umoPlaceholder": "platform:type:session",
+          "games": "Games",
+          "gamesHint": "Pick one or more games; existing subscriptions are not duplicated.",
+          "noGames": "No available games",
+          "selectGames": "Select at least one game",
+          "invalidUmo": "Invalid UMO: use three colon-separated segments.",
+          "submit": "Add subscription"
+        },
+        "aliases": {
+          "title": "Game aliases",
+          "hint": "Add recognizable aliases for games; separate multiple aliases with commas, enumeration commas or newlines.",
+          "emptyBody": "Configure activity sources to add game aliases.",
+          "addPlaceholder": "Enter aliases, e.g. HSR, Star Rail",
+          "addAria": "Add an alias for {game}",
+          "add": "Add",
+          "edit": "Edit",
+          "editAria": "Edit alias {alias}",
+          "delete": "Delete",
+          "deleteAria": "Delete alias {alias}",
+          "save": "Save",
+          "cancel": "Cancel",
+          "noAliases": "No aliases",
+          "count": "{count} aliases",
+          "sourceCount": "{count} sources",
+          "batchHint": "Supports batch input with , ， 、 and newlines",
+          "invalidAlias": "Aliases cannot be empty or contain spaces and are limited to 32 characters.",
+          "deleteConfirmTitle": "Delete this alias?",
+          "deleteConfirmBody": "Delete the alias “{alias}” from {game}.",
+          "added": "Added {count} aliases",
+          "updated": "Alias updated",
+          "deleted": "Alias deleted"
+        },
+        "sources": {
+          "title": "Activity sources",
+          "hint": "Sources decide which games are synced; saving may trigger one sync.",
+          "emptyBody": "Add a built-in or custom JSON activity source.",
+          "add": "Add source",
+          "edit": "Edit",
+          "delete": "Delete",
+          "save": "Save sources",
+          "saved": "Sources saved; a sync may be running",
+          "preset": "Built-in source",
+          "custom": "Custom JSON",
+          "type": "Source type",
+          "sourceId": "Source id",
+          "gameName": "Game name",
+          "game": "Game",
+          "priority": "Priority",
+          "url": "URL",
+          "urlHint": "Leave empty to use the built-in URL.",
+          "adapter": "Adapter",
+          "timezone": "Time zone",
+          "enabled": "Enabled",
+          "disabled": "Disabled",
+          "enabledField": "Enable this source",
+          "builtinUrl": "Built-in URL",
+          "warnings": "Source warnings: {message}",
+          "drawerAddTitle": "Add activity source",
+          "drawerEditTitle": "Edit activity source",
+          "json": "JSON config",
+          "jsonHint": "Paste one JSON object; see the README for field meanings.",
+          "jsonError": "Could not parse JSON: {message}",
+          "jsonObject": "The JSON value must be an object.",
+          "invalidPriority": "Priority must be an integer between 0 and 999.",
+          "invalidGame": "Select a game.",
+          "deleteConfirmTitle": "Delete this source?",
+          "deleteConfirmBody": "Delete {name}; saving may trigger a sync."
+        },
+        "reminder": {
+          "title": "Reminder settings",
+          "hint": "Remind subscribed sessions before activities end, using the configured lead days and time.",
+          "enabled": "Enable reminders",
+          "days": "Lead days",
+          "daysPlaceholder": "3,1",
+          "daysHint": "Comma separated; 3,1 reminds 3 days and 1 day before the end.",
+          "time": "Reminder time",
+          "timeHint": "HH:MM in the activity source time zone.",
+          "grace": "Grace window (hours)",
+          "maxSends": "Max sessions per tick",
+          "save": "Save reminder settings",
+          "saved": "Reminder settings saved",
+          "invalidDays": "Lead days must be positive integers separated by commas.",
+          "invalidTime": "Reminder time must use HH:MM.",
+          "invalidGrace": "Grace window must be an integer between 0 and 168.",
+          "invalidMaxSends": "Max sessions per tick must be an integer between 1 and 20."
+        },
+        "output": {
+          "title": "Message output",
+          "hint": "Control how /activity command output and end reminders are grouped.",
+          "perGame": "Send one message per game",
+          "perGameHint": "When enabled, both /activity command output and end reminders send one message per game; otherwise they are merged into one bubble.",
+          "save": "Save message output settings",
+          "saved": "Message output settings saved"
+        },
+        "reminderTest": {
+          "title": "Reminder test",
+          "hint": "Test messages are sent directly to the selected session; please confirm.",
+          "selectLabel": "Test session",
+          "option": "{umo} ({count} rules)",
+          "empty": "No subscribed sessions yet; add a subscription first.",
+          "send": "Force-push end reminder",
+          "sent": "Sent {count} test reminders to {umo}",
+          "sentPerGame": "Sent {count} test reminders to {umo} (one message per game)",
+          "errors": {
+            "disabled": "The reminder test button is disabled in the plugin configuration.",
+            "noSubscriptions": "This session has no subscription rules, so no test reminder can be sent.",
+            "noActivities": "The games subscribed by this session have no remindable activities right now.",
+            "rateLimited": "Too many test sends; retry in {seconds} seconds.",
+            "platformNotFound": "The platform adapter was not found, so the test reminder was not sent.",
+            "sendFailed": "Failed to send the test reminder: {value}"
+          }
+        },
+        "errors": {
+          "invalid_parameter": "Invalid request parameters.",
+          "invalid_umo": "Invalid session UMO.",
+          "unknown_game": "Unknown game: {value}",
+          "invalid_alias": "Invalid alias format.",
+          "alias_reserved": "The alias conflicts with a game name.",
+          "duplicate_alias": "This alias already exists.",
+          "settings_section_invalid": "Unknown settings section.",
+          "settings_invalid": "Invalid settings value.",
+          "source_invalid": "Invalid activity source config: {value}",
+          "not_found": "The record no longer exists; the list was refreshed.",
+          "internal_error": "Service unavailable, try again later.",
+          "unauthorized": "Administrator permission required.",
+          "unknown": "Operation failed: {message}"
         }
       },
       "errors": {

@@ -1,5 +1,7 @@
-/* Game activity sync view: single ES module, no dependencies, no build step.
+/* Game activity sync view: two ES modules, no dependencies, no build step.
  * Dynamic strings are written with textContent only; no HTML string injection. */
+
+import { createAdminPanel } from "./admin.js";
 
 const BRIDGE = window.AstrBotPluginView || window.AstrBotPluginPage || null;
 const BRIDGE_TIMEOUT_MS = 8000, REQUEST_TIMEOUT_MS = 15000, DEFAULT_POLL_SECONDS = 30;
@@ -10,7 +12,7 @@ const BRIDGE_FATAL = {
   kind: "fatal", titleKey: "errors.bridgeTitle", titleFallback: "未检测到 AstrBot 视图桥接",
   bodyKey: "errors.bridgeBody", bodyFallback: "请在 AstrBot WebUI 的插件详情页中打开本视图；若问题持续，请重载插件后刷新。",
 };
-const TABS = ["overview", "activities", "sources", "reminders"];
+const TABS = ["overview", "activities", "sources", "reminders", "manage"];
 const GAME_IDS = ["genshin", "starrail", "zenless", "arknights", "endfield", "wuthering_waves"];
 const ACTIVITY_STATUSES = ["upcoming", "active", "ending_soon", "ended", "removed"];
 const SOURCE_STATUSES = ["ok", "stale", "error", "disabled"];
@@ -613,6 +615,23 @@ function renderSkeletonPanel(tab, rows) {
   panel.append(skeletonBlock(rows), el("span", { className: "sr-only", text: t("aria.loading", "数据加载中") }));
   setPanelBusy(tab, true);
 }
+
+/* Manage tab panel: the admin UI lives in admin.js and receives the shared
+ * helpers explicitly so the two modules stay decoupled. */
+const adminPanel = createAdminPanel({
+  el,
+  t,
+  fmt,
+  clear,
+  svgIcon,
+  apiGet,
+  apiPost,
+  toast: showToast,
+  showToast,
+  renderSkeletonPanel,
+  panel: () => panelEl("manage"),
+  openConfirm,
+});
 
 function emptyState(options) {
   const wrap = el("div", { className: "c-empty", role: "status" });
@@ -1764,6 +1783,7 @@ function loadTab(tab) {
   if (tab === "activities") return requestActivities();
   if (tab === "sources") return loadSources();
   if (tab === "reminders") return loadReminders();
+  if (tab === "manage") return adminPanel.load();
   return Promise.resolve(true);
 }
 
@@ -1863,6 +1883,7 @@ function panelHasData(tab) {
   if (tab === "activities") return Boolean(state.activities.data);
   if (tab === "sources") return Boolean(state.sources.data);
   if (tab === "reminders") return Boolean(state.reminders.data);
+  if (tab === "manage") return adminPanel.hasData();
   return Boolean(state.overview);
 }
 
@@ -1877,7 +1898,7 @@ function applyTab(tab, skipLoad) {
   updateTabBar();
   if (target === "overview") renderOverview();
   else if (target === "activities") mountActivitiesIfNeeded();
-  else if (!panelHasData(target)) renderSkeletonPanel(target, target === "sources" ? 5 : 4);
+  else if (!panelHasData(target)) renderSkeletonPanel(target, target === "sources" ? 5 : target === "manage" ? 6 : 4);
   if (state.boot !== "ready" || skipLoad) return;
   loadTabNow(target);
 }
@@ -1945,6 +1966,7 @@ function renderAll() {
   if (state.tab === "activities") mountActivitiesIfNeeded();
   renderSources();
   renderReminders();
+  adminPanel.render();
   renderOverview();
   if (state.detailItem) renderDetailBody(state.detailItem);
   if (state.banner) renderBanner();
@@ -2060,6 +2082,7 @@ function bindStaticEvents() {
   if (sourcesPanel) sourcesPanel.addEventListener("click", onSourcesPanelClick);
   const remindersPanel = panelEl("reminders");
   if (remindersPanel) remindersPanel.addEventListener("click", onRemindersPanelClick);
+  adminPanel.bind();
 
   window.addEventListener("hashchange", () => applyHash(false));
   document.addEventListener("visibilitychange", onVisibilityChange);

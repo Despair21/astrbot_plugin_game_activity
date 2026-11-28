@@ -4,6 +4,82 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- SQLite storage in `state/activity.db` for game aliases and per-session
+  subscriptions (WAL, parameterized SQL, one short-lived connection per
+  operation). Aliases are NFKC-normalized, case-insensitively unique and must
+  not shadow a game id or an official game name.
+- Persistent plugin settings in `state/settings.json` (version 1) covering the
+  activity sources, reminder schedule and `output.per_game_messages`. On the
+  first start the settings are seeded from the legacy plugin configuration and
+  written to disk; later starts read only the settings state.
+- Service-level settings API (`settings_dto`, `save_settings_section`) for
+  validating and persisting the `sources`, `reminder` and `output` sections,
+  including source revalidation, snapshot retention for removed sources and a
+  background sync after source changes.
+- Admin bootstrap DTO (`admin_bootstrap`, alias `admin_dto`) exposing sessions
+  with their subscription rules, aliases, game/source metadata and settings for
+  the dashboard management view.
+- `output.per_game_messages` toggle surfaced through the effective config and
+  the dashboard overview payload.
+- Dashboard **管理** tab (admin-only): per-session subscription rules, game
+  aliases with tag editing, built-in/custom activity source editing, reminder
+  settings and the per-game message output switch.
+- Eight admin Web APIs under `/admin/*` (bootstrap, subscription add/remove/
+  clear, alias add/update/delete, settings save), all guarded by the dashboard
+  session.
+- `/活动列表` and `/活动今日` now support two output modes: combined
+  subscribed-game counts (default) or one detailed message per game.
+
+### Changed
+
+- Reminder messages are grouped by game (`【游戏】` header once); multiple
+  thresholds for one activity are merged into a single
+  `（提前 3 天、1 天提醒）` annotation.
+- Activity source, reminder and output settings moved out of the plugin config
+  page into the dashboard management tab; `_conf_schema.json` keeps the legacy
+  `sources`/`reminder` sections marked `invisible` so AstrBot does not delete
+  their values during an in-place upgrade, then migrates them into
+  `state/settings.json`/SQLite. Visible sections are `general`, `view` and
+  `advanced`.
+- Game argument resolution accepts admin-configured aliases in addition to the
+  canonical id and official name.
+- Reminder delivery targets now come from the SQLite subscription store instead
+  of the plugin configuration, so the reminder engine receives a
+  `game_id -> [umo]` mapping rebuilt after every subscription change.
+- Game arguments can be resolved through the alias store
+  (`GameActivityService.resolve_game`): canonical id first, then the official
+  game name, then a stored alias, all case-insensitive.
+- Subscription counts in the dashboard reminder payload are derived from the
+  distinct session UMOs stored in SQLite.
+- `metadata.yaml` version bumped to 0.2.0; first-run migration writes settings
+  and imports legacy subscription state without operator action.
+
+### Removed
+
+- `reminder.target_umos` is no longer part of the effective plugin
+  configuration. On first start every valid fixed target is migrated into one
+  subscription per current game and recorded under the
+  `legacy_targets_migrated` metadata key.
+- The legacy JSON subscription state (`state/subscriptions.json`) is migrated
+  into `state/activity.db` once and renamed to `subscriptions.json.migrated`;
+  the `legacy_subscriptions_migrated` metadata key records the migration.
+- Removed the `/活动订阅` and `/活动取消订阅` chat commands; subscriptions are
+  managed only by administrators in the dashboard management tab.
+
+### Fixed
+
+- `output.per_game_messages` now also applies to end-of-activity reminders:
+  when enabled each subscribed game is delivered as its own message per
+  session, ordered by the earliest activity end in the group, with failures
+  isolated to the failing game; `max_sends_per_tick` still counts sessions
+  (one session with several per-game messages consumes one send). Previously
+  the switch only affected `/活动列表` and `/活动今日`, and reminders were
+  always merged into one message per session.
+
 ## [0.1.0] - 2026-11-17
 
 ### Added

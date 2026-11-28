@@ -18,6 +18,9 @@ COMMAND_ALIASES = {
     "活动详情": "activity_detail",
     "活动同步": "activity_sync",
     "活动状态": "activity_status",
+}
+
+REMOVED_COMMAND_ALIASES = {
     "活动订阅": "activity_subscribe",
     "活动取消订阅": "activity_unsubscribe",
 }
@@ -46,6 +49,15 @@ def test_no_command_group_and_flat_decorators() -> None:
         assert decorator in source, f"missing flat decorator: {decorator}"
 
 
+def test_subscription_commands_are_removed() -> None:
+    source = read_main()
+    for name, alias in REMOVED_COMMAND_ALIASES.items():
+        assert name not in source, f"removed command still registered: {name}"
+        assert alias not in source, f"removed command alias still registered: {alias}"
+    assert "render_subscriptions" not in source
+    assert "render_subscription_change" not in source
+
+
 def test_help_text_lists_only_single_token_commands() -> None:
     for name in COMMAND_ALIASES:
         assert f"/{name}" in HELP_TEXT
@@ -53,6 +65,9 @@ def test_help_text_lists_only_single_token_commands() -> None:
     assert not re.search(r"/活动 [\u4e00-\u9fff]", HELP_TEXT)
     for old in OLD_SPACED_COMMANDS:
         assert old not in HELP_TEXT, f"old spaced command leaked: {old}"
+    for name in REMOVED_COMMAND_ALIASES:
+        assert f"/{name}" not in HELP_TEXT, f"removed command leaked: {name}"
+    assert "Dashboard「管理」" in HELP_TEXT
 
 
 def test_admin_decorator_precedes_sync_command() -> None:

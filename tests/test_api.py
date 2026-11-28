@@ -7,7 +7,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from game_activity import webapi
 from game_activity.commands import (
     HELP_TEXT,
@@ -74,6 +73,25 @@ class FakeService:
     def __init__(self) -> None:
         self.sources = [SimpleNamespace(game_id="starrail")]
         self.sync_result: tuple[bool, int] = (True, 0)
+        self.admin_error: Exception | None = None
+        self.remove_result = True
+        self.delete_alias_result = True
+        self.update_alias_row: dict | None = {
+            "id": 3,
+            "game_id": "starrail",
+            "alias": "星铁",
+            "created_at": 1,
+        }
+        self.clear_count = 2
+        self.calls: list[tuple] = []
+        self.saved_sections: list[tuple[str, object]] = []
+        self.reminder_test_error: Exception | None = None
+        self.reminder_test_result: dict = {
+            "umo": "aiocqhttp:GroupMessage:7",
+            "sent": 2,
+            "games": ["genshin", "starrail"],
+            "per_game": True,
+        }
 
     def health_dto(self) -> dict:
         return {"schema_version": 1, "status": "ok"}
@@ -95,6 +113,105 @@ class FakeService:
 
     async def start_manual_sync(self, game):
         return self.sync_result
+
+    # -- admin service API -------------------------------------------------
+
+    def _raise_admin_error(self) -> None:
+        if self.admin_error is not None:
+            raise self.admin_error
+
+    def admin_bootstrap(self) -> dict:
+        self._raise_admin_error()
+        return {
+            "schema_version": 1,
+            "sessions": [
+                {
+                    "umo": "aiocqhttp:GroupMessage:1",
+                    "rules": [
+                        {
+                            "id": 1,
+                            "game_id": "starrail",
+                            "game_name": "崩坏：星穹铁道",
+                            "created_at": 1700000000,
+                        },
+                    ],
+                },
+            ],
+            "aliases": [
+                {"id": 1, "game_id": "starrail", "alias": "星铁", "created_at": 1}
+            ],
+            "games": [
+                {
+                    "game_id": "starrail",
+                    "name": "崩坏：星穹铁道",
+                    "source_count": 1,
+                    "enabled_source_count": 1,
+                },
+            ],
+            "settings": {
+                "schema_version": 1,
+                "version": 1,
+                "sources": [{"game": "starrail"}],
+                "reminder": {
+                    "enabled": True,
+                    "remind_days_before": "3,1",
+                    "remind_time": "10:00",
+                    "max_grace_hours": 48,
+                    "max_sends_per_tick": 5,
+                },
+                "output": {"per_game_messages": False},
+                "games": [],
+                "source_warnings": [],
+            },
+        }
+
+    def add_subscriptions(self, umo: str, game_ids) -> list:
+        self._raise_admin_error()
+        self.calls.append(("add_subscriptions", umo, list(game_ids)))
+        return [
+            {"id": index, "umo": umo, "game_id": game}
+            for index, game in enumerate(game_ids, 1)
+        ]
+
+    def remove_subscription(self, subscription_id: int) -> bool:
+        self._raise_admin_error()
+        self.calls.append(("remove_subscription", subscription_id))
+        return self.remove_result
+
+    def clear_session(self, umo: str) -> int:
+        self._raise_admin_error()
+        self.calls.append(("clear_session", umo))
+        return self.clear_count
+
+    def add_aliases(self, game_id: str, aliases) -> list:
+        self._raise_admin_error()
+        self.calls.append(("add_aliases", game_id, list(aliases)))
+        return [
+            {"id": index, "game_id": game_id, "alias": alias}
+            for index, alias in enumerate(aliases, 1)
+        ]
+
+    def update_alias(self, alias_id: int, alias: str) -> dict | None:
+        self._raise_admin_error()
+        self.calls.append(("update_alias", alias_id, alias))
+        return self.update_alias_row
+
+    def delete_alias(self, alias_id: int) -> bool:
+        self._raise_admin_error()
+        self.calls.append(("delete_alias", alias_id))
+        return self.delete_alias_result
+
+    async def save_settings_section(self, section: str, value) -> dict:
+        self._raise_admin_error()
+        self.saved_sections.append((section, value))
+        payload = self.admin_bootstrap()
+        return payload["settings"]
+
+    async def send_test_reminder(self, umo: str) -> dict:
+        if self.reminder_test_error is not None:
+            raise self.reminder_test_error
+        self.calls.append(("send_test_reminder", umo))
+        return dict(self.reminder_test_result, umo=umo)
 
 
 def fake_json_response(data=None, *, status_code: int = 200, headers=None):
@@ -133,21 +250,41 @@ def use_request(**kwargs) -> None:
     webapi.request = FakeRequest(**kwargs)
 
 
-def test_registers_seven_prefixed_routes() -> None:
+ADMIN_SUFFIXES = (
+    "admin/bootstrap",
+    "admin/subscriptions",
+    "admin/subscriptions/remove",
+    "admin/subscriptions/clear",
+    "admin/aliases",
+    "admin/aliases/update",
+    "admin/aliases/delete",
+    "admin/settings",
+    "admin/reminders/test",
+)
+PUBLIC_SUFFIXES = (
+    "health",
+    "overview",
+    "games",
+    "activities",
+    "sources",
+    "sync",
+    "reminders",
+)
+
+
+def test_registers_prefixed_routes() -> None:
     context, _service = make_api()
-    assert len(context.routes) == 7
-    assert {entry[0] for entry in context.routes} == {
-        f"/{PLUGIN}/health",
-        f"/{PLUGIN}/overview",
-        f"/{PLUGIN}/games",
-        f"/{PLUGIN}/activities",
-        f"/{PLUGIN}/sources",
-        f"/{PLUGIN}/sync",
-        f"/{PLUGIN}/reminders",
-    }
+    routes = {entry[0] for entry in context.routes}
+    assert len(context.routes) == 16
+    assert {f"/{PLUGIN}/{suffix}" for suffix in PUBLIC_SUFFIXES} <= routes
+    assert {f"/{PLUGIN}/{suffix}" for suffix in ADMIN_SUFFIXES} <= routes
     methods = {entry[0].rsplit("/", 1)[-1]: entry[2] for entry in context.routes}
     assert methods["sync"] == ["POST"]
     assert methods["overview"] == ["GET"]
+    admin_methods = {entry[0]: entry[2] for entry in context.routes}
+    assert admin_methods[f"/{PLUGIN}/admin/bootstrap"] == ["GET"]
+    for suffix in ADMIN_SUFFIXES[1:]:
+        assert admin_methods[f"/{PLUGIN}/{suffix}"] == ["POST"]
 
 
 def test_unauthorized_returns_401() -> None:
@@ -343,3 +480,385 @@ def test_render_subscriptions_and_changes() -> None:
     assert render_subscription_change("starrail", True).startswith("已订阅")
     assert render_subscription_change("starrail", False).startswith("已取消订阅")
     assert "/活动列表 <游戏>" in HELP_TEXT
+
+
+# -- admin management API --------------------------------------------------
+
+
+def _admin_body(response: FakeResponse) -> dict:
+    return body_of(response)
+
+
+def test_admin_routes_require_username() -> None:
+    context, service = make_api()
+    for suffix in ADMIN_SUFFIXES:
+        use_request(username=None)
+        response = call(context, suffix)
+        assert response.status_code == 401, suffix
+        payload = _admin_body(response)
+        assert payload["message"].startswith("unauthorized:")
+        assert payload["data"]["schema_version"] == 1
+    assert service.calls == []
+
+
+def test_admin_bootstrap_shape() -> None:
+    context, _service = make_api()
+    use_request()
+    response = call(context, "admin/bootstrap")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["schema_version"] == 1
+    assert payload["sessions"][0]["umo"] == "aiocqhttp:GroupMessage:1"
+    assert payload["sessions"][0]["rules"][0]["game_id"] == "starrail"
+    assert payload["aliases"][0]["alias"] == "星铁"
+    assert payload["games"][0]["game_id"] == "starrail"
+    assert payload["settings"]["output"] == {"per_game_messages": False}
+    assert payload["settings"]["reminder"]["remind_time"] == "10:00"
+
+
+def test_admin_add_subscriptions_success() -> None:
+    context, service = make_api()
+    use_request(
+        body={"umo": "aiocqhttp:GroupMessage:7", "game_ids": ["starrail", "genshin"]}
+    )
+    response = call(context, "admin/subscriptions")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["schema_version"] == 1
+    assert [row["game_id"] for row in payload["subscriptions"]] == [
+        "starrail",
+        "genshin",
+    ]
+    assert service.calls[-1] == (
+        "add_subscriptions",
+        "aiocqhttp:GroupMessage:7",
+        ["starrail", "genshin"],
+    )
+    # Adding the same games again is idempotent and stays a success response.
+    response = call(context, "admin/subscriptions")
+    assert response.status_code == 200
+
+
+def test_admin_add_subscriptions_validation() -> None:
+    context, _service = make_api()
+    bodies = [
+        {},
+        {"umo": "", "game_ids": ["starrail"]},
+        {"umo": "bad umo", "game_ids": ["starrail"]},
+        {"umo": "only:two", "game_ids": ["starrail"]},
+        {"umo": "a:b:c"},
+        {"umo": "a:b:c", "game_ids": []},
+        {"umo": "a:b:c", "game_ids": "starrail"},
+        {"umo": "a:b:c", "game_ids": [1]},
+        {"umo": "a:b:c", "game_ids": ["bad game"]},
+        ["not", "a", "dict"],
+    ]
+    for body in bodies:
+        use_request(body=body)
+        response = call(context, "admin/subscriptions")
+        assert response.status_code == 400, body
+        assert _admin_body(response)["message"].startswith("invalid_parameter:")
+        assert _admin_body(response)["data"]["schema_version"] == 1
+
+
+def test_admin_add_subscriptions_service_errors() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c", "game_ids": ["starrail"]})
+    for marker in ("invalid_umo", "unknown_game:genshin"):
+        service.admin_error = ValueError(marker)
+        response = call(context, "admin/subscriptions")
+        assert response.status_code == 400
+        assert _admin_body(response)["message"].startswith(marker.split(":")[0] + ":")
+    service.admin_error = RuntimeError("secret db path")
+    response = call(context, "admin/subscriptions")
+    assert response.status_code == 500
+    payload = _admin_body(response)
+    assert payload["message"] == "internal_error: RuntimeError"
+    assert "secret" not in response.body.decode("utf-8")
+
+
+def test_admin_remove_subscription() -> None:
+    context, service = make_api()
+    use_request(body={"id": 5})
+    response = call(context, "admin/subscriptions/remove")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["removed"] is True
+    assert payload["id"] == 5
+    assert payload["schema_version"] == 1
+    service.remove_result = False
+    response = call(context, "admin/subscriptions/remove")
+    assert response.status_code == 404
+    assert _admin_body(response)["message"].startswith("not_found:")
+    for body in ({}, {"id": 0}, {"id": "5"}, {"id": True}):
+        use_request(body=body)
+        response = call(context, "admin/subscriptions/remove")
+        assert response.status_code == 400, body
+
+
+def test_admin_clear_session() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "aiocqhttp:GroupMessage:7"})
+    response = call(context, "admin/subscriptions/clear")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["removed"] == 2
+    assert payload["umo"] == "aiocqhttp:GroupMessage:7"
+    assert service.calls[-1] == ("clear_session", "aiocqhttp:GroupMessage:7")
+    use_request(body={})
+    assert call(context, "admin/subscriptions/clear").status_code == 400
+    service.admin_error = ValueError("invalid_umo")
+    use_request(body={"umo": "a:b:c"})
+    response = call(context, "admin/subscriptions/clear")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("invalid_umo:")
+
+
+def test_admin_add_aliases_success_and_batch() -> None:
+    context, service = make_api()
+    use_request(body={"game_id": "starrail", "aliases": ["星铁", "崩铁"]})
+    response = call(context, "admin/aliases")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert [row["alias"] for row in payload["aliases"]] == ["星铁", "崩铁"]
+    assert payload["game_id"] == "starrail"
+    assert service.calls[-1] == ("add_aliases", "starrail", ["星铁", "崩铁"])
+
+
+def test_admin_alias_errors_are_mapped() -> None:
+    context, service = make_api()
+    use_request(body={"game_id": "starrail", "aliases": ["星铁"]})
+    conflicts = ("duplicate_alias:星铁", "alias_reserved:原神")
+    for marker in conflicts:
+        service.admin_error = ValueError(marker)
+        response = call(context, "admin/aliases")
+        assert response.status_code == 409
+        assert _admin_body(response)["message"].startswith(marker.split(":")[0] + ":")
+    service.admin_error = ValueError("unknown_game:nope")
+    response = call(context, "admin/aliases")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("unknown_game:")
+    service.admin_error = ValueError("invalid_alias")
+    response = call(context, "admin/aliases")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("invalid_alias:")
+
+
+def test_admin_alias_body_validation() -> None:
+    context, _service = make_api()
+    bodies = [
+        {},
+        {"game_id": "bad game", "aliases": ["x"]},
+        {"game_id": "starrail", "aliases": []},
+        {"game_id": "starrail", "aliases": "x"},
+        {"game_id": "starrail", "aliases": [""]},
+        {"game_id": "starrail", "aliases": ["x" * 33]},
+        {"game_id": "starrail", "aliases": [1]},
+    ]
+    for body in bodies:
+        use_request(body=body)
+        response = call(context, "admin/aliases")
+        assert response.status_code == 400, body
+        assert _admin_body(response)["message"].startswith("invalid_parameter:")
+
+
+def test_admin_update_alias() -> None:
+    context, service = make_api()
+    use_request(body={"id": 3, "alias": "星铁"})
+    response = call(context, "admin/aliases/update")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["alias"]["id"] == 3
+    assert service.calls[-1] == ("update_alias", 3, "星铁")
+    service.update_alias_row = None
+    response = call(context, "admin/aliases/update")
+    assert response.status_code == 404
+    assert _admin_body(response)["message"].startswith("not_found:")
+    service.admin_error = ValueError("duplicate_alias:星铁")
+    response = call(context, "admin/aliases/update")
+    assert response.status_code == 409
+    for body in ({"id": 3}, {"id": 0, "alias": "x"}, {"id": 3, "alias": ""}):
+        use_request(body=body)
+        assert call(context, "admin/aliases/update").status_code == 400, body
+
+
+def test_admin_delete_alias() -> None:
+    context, service = make_api()
+    use_request(body={"id": 4})
+    response = call(context, "admin/aliases/delete")
+    assert response.status_code == 200
+    assert _admin_body(response)["removed"] is True
+    service.delete_alias_result = False
+    response = call(context, "admin/aliases/delete")
+    assert response.status_code == 404
+    assert _admin_body(response)["message"].startswith("not_found:")
+    use_request(body={"id": -1})
+    assert call(context, "admin/aliases/delete").status_code == 400
+
+
+def test_admin_save_settings_sections() -> None:
+    context, service = make_api()
+    use_request(body={"section": "output", "value": {"per_game_messages": True}})
+    response = call(context, "admin/settings")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["section"] == "output"
+    assert payload["schema_version"] == 1
+    assert payload["settings"]["schema_version"] == 1
+    assert service.saved_sections[-1] == ("output", {"per_game_messages": True})
+
+    use_request(
+        body={
+            "section": "reminder",
+            "value": {"enabled": False, "remind_time": "09:30"},
+        }
+    )
+    response = call(context, "admin/settings")
+    assert response.status_code == 200
+    assert service.saved_sections[-1][0] == "reminder"
+
+    use_request(body={"section": "sources", "value": [{"game": "starrail"}]})
+    response = call(context, "admin/settings")
+    assert response.status_code == 200
+    assert service.saved_sections[-1][0] == "sources"
+
+
+def test_admin_settings_validation_and_mapping() -> None:
+    context, service = make_api()
+    bodies = [
+        {},
+        {"section": 1, "value": {}},
+        {"section": "reminder"},
+        {"section": "reminder", "value": ["not", "dict"]},
+        {"section": "output", "value": "x"},
+        {"section": "sources", "value": {}},
+    ]
+    for body in bodies:
+        use_request(body=body)
+        response = call(context, "admin/settings")
+        assert response.status_code == 400, body
+    markers = {
+        "settings_section_invalid:nope": 400,
+        "settings_invalid:reminder": 400,
+        "source_invalid:bad_url": 400,
+    }
+    for marker, status in markers.items():
+        service.admin_error = ValueError(marker)
+        use_request(body={"section": "sources", "value": []})
+        response = call(context, "admin/settings")
+        assert response.status_code == status
+        assert _admin_body(response)["message"].startswith(marker.split(":")[0] + ":")
+
+
+def test_admin_malformed_json_body() -> None:
+    context, _service = make_api()
+    use_request(body=ValueError("bad json"))
+    response = call(context, "admin/subscriptions")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("invalid_parameter:")
+
+
+def test_admin_success_payloads_always_carry_schema_version() -> None:
+    context, _service = make_api()
+    cases = [
+        ("admin/bootstrap", None),
+        ("admin/subscriptions", {"umo": "a:b:c", "game_ids": ["starrail"]}),
+        ("admin/subscriptions/remove", {"id": 1}),
+        ("admin/subscriptions/clear", {"umo": "a:b:c"}),
+        ("admin/aliases", {"game_id": "starrail", "aliases": ["x"]}),
+        ("admin/aliases/update", {"id": 1, "alias": "y"}),
+        ("admin/aliases/delete", {"id": 1}),
+        (
+            "admin/settings",
+            {"section": "output", "value": {"per_game_messages": False}},
+        ),
+        ("admin/reminders/test", {"umo": "a:b:c"}),
+    ]
+    for suffix, body in cases:
+        use_request(body=body)
+        response = call(context, suffix)
+        assert response.status_code == 200, suffix
+        assert _admin_body(response)["schema_version"] == 1, suffix
+
+
+# -- reminder test API -----------------------------------------------------
+
+
+def test_admin_reminder_test_success() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "aiocqhttp:GroupMessage:7"})
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 200
+    payload = _admin_body(response)
+    assert payload["schema_version"] == 1
+    assert payload["umo"] == "aiocqhttp:GroupMessage:7"
+    assert payload["sent"] == 2
+    assert payload["games"] == ["genshin", "starrail"]
+    assert payload["per_game"] is True
+    assert service.calls[-1] == (
+        "send_test_reminder",
+        "aiocqhttp:GroupMessage:7",
+    )
+
+
+def test_admin_reminder_test_markers_and_status_codes() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    cases = {
+        "reminder_test_disabled": 403,
+        "no_subscriptions": 400,
+        "no_activities": 400,
+        "platform_not_found": 400,
+        "test_send_failed:RuntimeError": 400,
+    }
+    for marker, status in cases.items():
+        service.reminder_test_error = ValueError(marker)
+        response = call(context, "admin/reminders/test")
+        assert response.status_code == status, marker
+        payload = _admin_body(response)
+        assert payload["message"].startswith(marker.split(":")[0] + ":"), marker
+        assert payload["data"]["schema_version"] == 1
+
+
+def test_admin_reminder_test_rate_limited() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    service.reminder_test_error = ValueError("test_rate_limited:3")
+    response = call(context, "admin/reminders/test")
+    payload = _admin_body(response)
+    assert response.status_code == 429
+    assert payload["message"].startswith("test_rate_limited:")
+    assert payload["message"].endswith(": 3")
+    assert payload["data"]["retry_after_seconds"] == 3
+    assert payload["data"]["schema_version"] == 1
+
+
+def test_admin_reminder_test_body_validation() -> None:
+    context, _service = make_api()
+    bodies = [
+        {},
+        {"umo": ""},
+        {"umo": "only:two"},
+        {"umo": "bad umo"},
+        {"umo": 1},
+        ["not", "a", "dict"],
+    ]
+    for body in bodies:
+        use_request(body=body)
+        response = call(context, "admin/reminders/test")
+        assert response.status_code == 400, body
+    use_request(body={"umo": "bad"})
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 400
+    assert _admin_body(response)["message"].startswith("invalid_umo:")
+
+
+def test_admin_reminder_test_internal_error_is_masked() -> None:
+    context, service = make_api()
+    use_request(body={"umo": "a:b:c"})
+    service.reminder_test_error = RuntimeError("secret db path")
+    response = call(context, "admin/reminders/test")
+    assert response.status_code == 500
+    payload = _admin_body(response)
+    assert payload["message"] == "internal_error: RuntimeError"
+    assert "secret" not in response.body.decode("utf-8")

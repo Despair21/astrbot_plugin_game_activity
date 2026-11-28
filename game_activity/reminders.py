@@ -211,7 +211,9 @@ class ReminderEngine:
             now: Current epoch seconds (injected for deterministic tests).
             activities: All persisted activities across games.
             subscriptions: ``game_id -> [umo]`` from the subscription store.
-            config: Reminder settings (``remind_days`` is already parsed).
+            config: Reminder settings (``remind_days`` is already parsed);
+                ``per_game_messages`` selects one message per game instead of
+                one merged message per session.
             send_message: Async callable ``(umo, text) -> bool``.
             timezones: Optional ``source_id -> IANA timezone`` mapping.
 
@@ -226,16 +228,12 @@ class ReminderEngine:
         remind_days = list(config.get("remind_days") or [1])
         remind_time = str(config.get("remind_time") or "10:00")
         grace_seconds = max(0, int(config.get("max_grace_hours", 48))) * 3600
-        targets_override = [
-            str(umo) for umo in (config.get("target_umos") or []) if str(umo).strip()
-        ]
         by_key = {str(activity.get("key") or ""): activity for activity in activities}
 
         stats["created"] += self._ensure_jobs(
             items,
             activities,
             subscriptions,
-            targets_override,
             remind_days,
             remind_time,
             now,
@@ -250,6 +248,7 @@ class ReminderEngine:
             int(config.get("max_sends_per_tick", 5)),
             send_message,
             stats,
+            per_game_messages=bool(config.get("per_game_messages", False)),
         )
         for job in items.values():
             job["status"] = derive_job_status(job)
@@ -265,7 +264,6 @@ class ReminderEngine:
         items: dict[str, Any],
         activities: list[dict[str, Any]],
         subscriptions: dict[str, list[str]],
-        targets_override: list[str],
         remind_days: list[int],
         remind_time: str,
         now: int,
@@ -290,11 +288,7 @@ class ReminderEngine:
                     source_id,
                 )
                 continue
-            targets = self._targets_for(
-                activity,
-                subscriptions,
-                targets_override,
-            )
+            targets = self._targets_for(activity, subscriptions)
             for threshold in remind_days:
                 key = f"{activity_key}#{threshold}"
                 existing = items.get(key)
@@ -362,12 +356,11 @@ class ReminderEngine:
     def _targets_for(
         activity: dict[str, Any],
         subscriptions: dict[str, list[str]],
-        targets_override: list[str],
     ) -> list[str]:
+        """Return the deduplicated subscriber UMOs for one activity's game."""
         game_id = str(activity.get("game_id") or "")
-        combined = list(subscriptions.get(game_id) or []) + targets_override
         result: list[str] = []
-        for umo in combined:
+        for umo in subscriptions.get(game_id) or []:
             text = str(umo).strip()
             if text and text not in result:
                 result.append(text)
@@ -409,7 +402,24 @@ class ReminderEngine:
         max_sends: int,
         send_message: SENDERS,
         stats: dict[str, int],
+        *,
+        per_game_messages: bool = False,
     ) -> None:
+        """Deliver every due target once, optionally split per game.
+
+        Args:
+            items: Reminder jobs from the persisted state.
+            by_key: ``activity_key -> merged activity`` lookup.
+            now: Current epoch seconds.
+            grace_seconds: Late-delivery window; older targets are skipped.
+            max_sends: Maximum number of sessions contacted in this tick.
+            send_message: Async callable ``(umo, text) -> bool``.
+            stats: Tick counters updated in place.
+            per_game_messages: When true, deliver one message per game and
+                session, ordered by the earliest activity end in each group;
+                failures stay isolated to the failing game. When false, send
+                one merged message per session as before.
+        """
         due: dict[str, list[dict[str, Any]]] = {}
         for job in items.values():
             if job.get("status") != "pending":
@@ -434,39 +444,88 @@ class ReminderEngine:
 
         sends_used = 0
         for umo in sorted(due):
-            jobs = due[umo]
             if sends_used >= max_sends:
                 break
+            # One session is one send against the per-tick limit even when its
+            # output is split into several per-game messages.
             sends_used += 1
-            text = self._format_batch(jobs, by_key)
-            try:
-                delivered = await send_message(umo, text)
-            except ValueError as exc:
-                self._apply_failure(jobs, umo, now, "invalid_session", permanent=True)
-                stats["failed"] += 1
-                self.logger.warning("Reminder target invalid: %s", type(exc).__name__)
-            except Exception as exc:  # noqa: BLE001 - classify all sender failures
-                self._apply_failure(jobs, umo, now, str(exc)[:300], permanent=False)
-                stats["failed"] += 1
+            jobs = due[umo]
+            batches: list[tuple[list[dict[str, Any]], str]] = []
+            if per_game_messages:
+                by_game: dict[str, list[dict[str, Any]]] = {}
+                for job in jobs:
+                    activity = by_key.get(str(job.get("activity_key") or ""))
+                    game_id = str(
+                        job.get("game_id")
+                        or (activity.get("game_id") if activity else "")
+                        or "",
+                    )
+                    by_game.setdefault(game_id, []).append(job)
+                ordered_games = sorted(
+                    by_game.items(),
+                    key=lambda item: (
+                        min(
+                            int(
+                                (
+                                    by_key.get(str(job.get("activity_key") or "")) or {}
+                                ).get("end_epoch")
+                                or 0,
+                            )
+                            for job in item[1]
+                        ),
+                        item[0],
+                    ),
+                )
+                for _game_id, game_jobs in ordered_games:
+                    text = self._format_batch(game_jobs, by_key)
+                    if text:
+                        batches.append((game_jobs, text))
             else:
-                if delivered:
-                    for job in jobs:
-                        target = job["targets"].get(umo)
-                        if target is not None:
-                            target["status"] = "sent"
-                            target["sent_at"] = now
-                            target["next_attempt_at"] = 0
-                            target["last_error"] = ""
-                            stats["sent"] += 1
-                else:
+                batches.append((jobs, self._format_batch(jobs, by_key)))
+            for batch_jobs, text in batches:
+                try:
+                    delivered = await send_message(umo, text)
+                except ValueError as exc:
                     self._apply_failure(
-                        jobs,
+                        batch_jobs,
                         umo,
                         now,
-                        "platform_not_found",
+                        "invalid_session",
                         permanent=True,
                     )
                     stats["failed"] += 1
+                    self.logger.warning(
+                        "Reminder target invalid: %s",
+                        type(exc).__name__,
+                    )
+                except Exception as exc:  # noqa: BLE001 - classify all sender failures
+                    self._apply_failure(
+                        batch_jobs,
+                        umo,
+                        now,
+                        str(exc)[:300],
+                        permanent=False,
+                    )
+                    stats["failed"] += 1
+                else:
+                    if delivered:
+                        for job in batch_jobs:
+                            target = job["targets"].get(umo)
+                            if target is not None:
+                                target["status"] = "sent"
+                                target["sent_at"] = now
+                                target["next_attempt_at"] = 0
+                                target["last_error"] = ""
+                                stats["sent"] += 1
+                    else:
+                        self._apply_failure(
+                            batch_jobs,
+                            umo,
+                            now,
+                            "platform_not_found",
+                            permanent=True,
+                        )
+                        stats["failed"] += 1
 
     @staticmethod
     def _apply_failure(
@@ -513,32 +572,79 @@ class ReminderEngine:
     def _format_batch(
         jobs: list[dict[str, Any]],
         by_key: dict[str, dict[str, Any]],
+        test: bool = False,
     ) -> str:
-        seen: dict[str, int] = {}
-        lines: list[str] = []
+        """Render one delivery batch grouped by game and ending time.
+
+        Multiple thresholds for the same activity are merged into a single
+        line such as ``（提前 3 天、1 天提醒）``; the game header appears once.
+
+        Args:
+            jobs: Due jobs for one target.
+            by_key: ``activity_key -> merged activity`` lookup.
+            test: When true, render the manual test variant: the header reads
+                ``活动即将结束提醒（测试）：`` and every activity line ends with
+                ``（测试提醒）`` so nobody mistakes it for a real reminder.
+
+        Returns:
+            The reminder message, or an empty string when nothing renders.
+        """
+        header = "活动即将结束提醒（测试）：\n" if test else "活动即将结束提醒：\n"
+        grouped: dict[str, dict[str, Any]] = {}
         for job in jobs:
-            activity = by_key.get(str(job.get("activity_key") or ""))
+            activity_key = str(job.get("activity_key") or "")
+            activity = by_key.get(activity_key)
             if activity is None:
                 continue
-            activity_key = str(job.get("activity_key") or "")
-            threshold = int(job.get("threshold_days") or 0)
-            if activity_key in seen and seen[activity_key] <= threshold:
-                continue
-            seen[activity_key] = threshold
-            game_name = GAME_NAMES.get(
-                str(activity.get("game_id") or ""),
-                str(activity.get("game_id") or ""),
+            entry = grouped.setdefault(
+                activity_key,
+                {"activity": activity, "thresholds": set()},
             )
-            end_text = str(activity.get("end_iso") or "").replace("T", " ")[:16]
-            lines.append(
-                f"⏰ {game_name} · {activity.get('name') or ''} "
-                f"将于 {end_text} 结束（提前 {threshold} 天提醒）",
-            )
-        if not lines:
+            entry["thresholds"].add(int(job.get("threshold_days") or 0))
+        if not grouped:
             return ""
-        hidden = len(lines) - MAX_LINES
-        body = "\n".join(lines[:MAX_LINES])
+
+        ordered = sorted(
+            grouped.values(),
+            key=lambda entry: (
+                int(entry["activity"].get("end_epoch") or 0),
+                str(entry["activity"].get("key") or ""),
+            ),
+        )
+        by_game: dict[str, list[dict[str, Any]]] = {}
+        for entry in ordered:
+            game_id = str(entry["activity"].get("game_id") or "")
+            by_game.setdefault(game_id, []).append(entry)
+        lines: list[str] = []
+        shown = 0
+        for game_id in sorted(
+            by_game,
+            key=lambda game: int(
+                by_game[game][0]["activity"].get("end_epoch") or 0,
+            ),
+        ):
+            if shown >= MAX_LINES:
+                break
+            lines.append(f"【{GAME_NAMES.get(game_id, game_id)}】")
+            for entry in by_game[game_id]:
+                if shown >= MAX_LINES:
+                    break
+                activity = entry["activity"]
+                thresholds = "、".join(
+                    f"{day} 天" for day in sorted(entry["thresholds"], reverse=True)
+                )
+                end_text = str(activity.get("end_iso") or "").replace("T", " ")[:16]
+                kind = str(activity.get("kind") or "")
+                if test:
+                    note = "（测试提醒）"
+                else:
+                    note = f"（提前 {thresholds}提醒）"
+                lines.append(
+                    f"「{activity.get('name') or ''}」{kind} 将于 {end_text} 结束{note}",
+                )
+                shown += 1
+        hidden = len(ordered) - shown
+        body = "\n".join(lines)
         if hidden > 0:
-            body += f"\n另有 {hidden} 条提醒未显示，请使用 /活动列表 查看。"
-        text = "活动即将结束提醒：\n" + body
-        return text[:MAX_TEXT_CHARS]
+            body += f"\n另有 {hidden} 条活动提醒未显示，请使用 /活动列表 查看。"
+        return (header + body)[:MAX_TEXT_CHARS]

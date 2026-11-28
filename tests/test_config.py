@@ -11,8 +11,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-
-from game_activity.service import GameActivityService, normalize_config
+from game_activity.models import GAME_IDS
+from game_activity.service import (
+    DEFAULT_SETTINGS,
+    GameActivityService,
+    normalize_config,
+    normalize_settings,
+)
 
 LOGGER = logging.getLogger("test_config")
 TZ = timezone(timedelta(hours=8))
@@ -87,9 +92,12 @@ def test_normalize_config_defaults() -> None:
     assert config["enabled"] is True
     assert config["sync_interval_minutes"] == 30
     assert config["remind_days"] == [1, 3]
-    assert config["target_umos"] == []
+    assert config["legacy_target_umos"] == []
+    assert config["per_game_messages"] is False
+    assert "target_umos" not in config
     assert config["retention_days"] == 7
     assert config["poll_seconds"] == 30
+    assert config["enable_reminder_test"] is False
 
 
 def test_normalize_config_clamps_invalid_values() -> None:
@@ -108,7 +116,11 @@ def test_normalize_config_clamps_invalid_values() -> None:
                 "max_sends_per_tick": 0,
                 "target_umos": ["umo_a", "", 5],
             },
-            "view": {"poll_seconds": 1, "show_covers": False},
+            "view": {
+                "poll_seconds": 1,
+                "show_covers": False,
+                "enable_reminder_test": "yes",
+            },
             "advanced": {"retention_days": 999, "allow_insecure_http": True},
         },
     )
@@ -120,9 +132,12 @@ def test_normalize_config_clamps_invalid_values() -> None:
     assert config["remind_days"] == [1]
     assert config["max_grace_hours"] == 168
     assert config["max_sends_per_tick"] == 1
-    assert config["target_umos"] == ["umo_a", "5"]
+    assert "target_umos" not in config
+    assert config["legacy_target_umos"] == ["umo_a", "5"]
+    assert config["per_game_messages"] is False
     assert config["poll_seconds"] == 10
     assert config["show_covers"] is False
+    assert config["enable_reminder_test"] is False
     assert config["retention_days"] == 90
     assert config["allow_insecure_http"] is True
 
@@ -388,7 +403,7 @@ class FakeSendContext:
 
 
 class FakeMessageChain:
-    def message(self, text: str) -> "FakeMessageChain":
+    def message(self, text: str) -> FakeMessageChain:
         self.text = text
         return self
 
@@ -475,3 +490,523 @@ def test_merged_activities_deduplicates_sources(data_root) -> None:
     rows = service.merged_activities()
     assert len(rows) == 1
     assert rows[0]["merged_sources"] == ["source_a#a1", "source_b#a1"]
+
+
+# -- settings state --------------------------------------------------------
+
+
+async def _noop_sync(game=None, *, manual=False):
+    """Stand-in for the network sync so start/stop tests stay offline."""
+    return {"sources": 0, "succeeded": 0, "failed": 0}
+
+
+def start_and_stop(service: GameActivityService) -> None:
+    """Run start() and stop() in one loop with the network sync stubbed out."""
+    service.sync = _noop_sync  # type: ignore[assignment]
+
+    async def scenario() -> None:
+        await service.start()
+        await service.stop()
+
+    asyncio.run(scenario())
+
+
+def test_normalize_settings_defaults() -> None:
+    settings = normalize_settings(None, None)
+    assert settings["version"] == 1
+    assert settings["sources"] == DEFAULT_SETTINGS["sources"]
+    assert all(entry["game"] in GAME_IDS for entry in settings["sources"])
+    assert settings["reminder"] == {
+        "enabled": True,
+        "remind_days_before": "3,1",
+        "remind_time": "10:00",
+        "max_grace_hours": 48,
+        "max_sends_per_tick": 5,
+    }
+    assert "target_umos" not in settings["reminder"]
+    assert settings["output"] == {"per_game_messages": False}
+
+
+def test_normalize_settings_imports_legacy_config() -> None:
+    legacy = {
+        "sources": [{"game": "starrail"}],
+        "reminder": {
+            "enabled": False,
+            "remind_days_before": "7,3",
+            "remind_time": "08:30",
+            "max_grace_hours": 12,
+            "max_sends_per_tick": 2,
+            "target_umos": ["qq_official:GroupMessage:10001"],
+        },
+    }
+    settings = normalize_settings(None, legacy)
+    assert settings["sources"] == [{"game": "starrail"}]
+    assert settings["reminder"] == {
+        "enabled": False,
+        "remind_days_before": "7,3",
+        "remind_time": "08:30",
+        "max_grace_hours": 12,
+        "max_sends_per_tick": 2,
+    }
+    assert "target_umos" not in settings["reminder"]
+
+
+def test_normalize_settings_clamps_invalid_values() -> None:
+    raw = {
+        "sources": [{"game": "genshin"}],
+        "reminder": {
+            "enabled": "yes",
+            "remind_days_before": "bad,-3",
+            "remind_time": "25:99",
+            "max_grace_hours": 9999,
+            "max_sends_per_tick": 0,
+        },
+        "output": {"per_game_messages": 1},
+    }
+    legacy = {
+        "sources": [{"game": "starrail"}],
+        "reminder": {"enabled": True},
+    }
+    settings = normalize_settings(raw, legacy)
+    assert settings["sources"] == [{"game": "genshin"}]
+    assert settings["reminder"] == {
+        "enabled": True,
+        "remind_days_before": "3,1",
+        "remind_time": "10:00",
+        "max_grace_hours": 168,
+        "max_sends_per_tick": 1,
+    }
+    assert settings["output"] == {"per_game_messages": False}
+
+
+def test_first_start_persists_settings_from_legacy_config(data_root) -> None:
+    service = make_service(
+        data_root,
+        config={
+            "general": {"enabled": False},
+            "sources": [{"game": "genshin"}],
+            "reminder": {
+                "enabled": False,
+                "remind_days_before": "7,3",
+                "remind_time": "08:30",
+                "max_grace_hours": 12,
+                "max_sends_per_tick": 2,
+                "target_umos": ["qq_official:GroupMessage:10001"],
+            },
+        },
+    )
+    start_and_stop(service)
+
+    stored = service.store.load_state("settings", {})
+    assert stored["version"] == 1
+    assert stored["sources"] == [{"game": "genshin"}]
+    assert stored["reminder"] == {
+        "enabled": False,
+        "remind_days_before": "7,3",
+        "remind_time": "08:30",
+        "max_grace_hours": 12,
+        "max_sends_per_tick": 2,
+    }
+    assert "target_umos" not in stored["reminder"]
+    assert stored["output"] == {"per_game_messages": False}
+
+    assert service.config["enabled"] is False
+    assert service.config["remind_enabled"] is False
+    assert service.config["remind_days"] == [3, 7]
+    assert service.config["remind_time"] == "08:30"
+    assert service.config["max_grace_hours"] == 12
+    assert service.config["max_sends_per_tick"] == 2
+    assert service.config["per_game_messages"] is False
+    assert "target_umos" not in service.config
+    assert {source.game_id for source in service.sources} == {"genshin"}
+    assert service.config["sources"] == [{"game": "genshin"}]
+
+
+def test_start_prefers_persisted_settings_over_legacy_config(data_root) -> None:
+    first = make_service(
+        data_root,
+        config={
+            "sources": [{"game": "genshin"}],
+            "reminder": {"enabled": False},
+        },
+    )
+    start_and_stop(first)
+
+    second = make_service(
+        data_root,
+        config={
+            "sources": [{"game": "starrail"}],
+            "reminder": {"enabled": True},
+        },
+    )
+    start_and_stop(second)
+    assert {source.game_id for source in second.sources} == {"genshin"}
+    assert second.config["remind_enabled"] is False
+
+
+# -- legacy migrations -----------------------------------------------------
+
+
+def test_start_migrates_legacy_subscriptions_json(data_root) -> None:
+    service = make_service(data_root)
+    service.store.save_state(
+        "subscriptions",
+        {
+            "schema_version": 1,
+            "by_game": {
+                "starrail": ["qq_official:GroupMessage:10001"],
+                "genshin": ["bad"],
+            },
+        },
+    )
+    start_and_stop(service)
+
+    rows = service.db.list_subscriptions()
+    assert [(row["umo"], row["game_id"]) for row in rows] == [
+        ("qq_official:GroupMessage:10001", "starrail"),
+    ]
+    assert service.db.get_meta("legacy_subscriptions_migrated") == "1"
+    state_dir = service.store.state_dir
+    assert not (state_dir / "subscriptions.json").exists()
+    assert (state_dir / "subscriptions.json.migrated").exists()
+    assert service.subscriptions_by_game() == {
+        "starrail": ["qq_official:GroupMessage:10001"],
+    }
+    assert service.reminders_dto()["subscriptions"]["count"] == 1
+
+
+def test_start_migrates_legacy_fixed_targets(data_root) -> None:
+    config = {
+        "reminder": {
+            "target_umos": [
+                "qq_official:GroupMessage:10001",
+                "webchat:GroupMessage:g1",
+                "bad",
+            ],
+        },
+    }
+    service = make_service(data_root, config=config)
+    start_and_stop(service)
+
+    rows = service.db.list_subscriptions()
+    assert len(rows) == 2 * len(GAME_IDS)
+    assert {row["umo"] for row in rows} == {
+        "qq_official:GroupMessage:10001",
+        "webchat:GroupMessage:g1",
+    }
+    assert {row["game_id"] for row in rows} == set(GAME_IDS)
+    assert service.db.get_meta("legacy_targets_migrated") == "1"
+    assert "target_umos" not in service.store.load_state("settings", {})["reminder"]
+    assert service.config["legacy_target_umos"] == [
+        "qq_official:GroupMessage:10001",
+        "webchat:GroupMessage:g1",
+        "bad",
+    ]
+
+    # A second start must not duplicate the migrated rows.
+    start_and_stop(service)
+    assert len(service.db.list_subscriptions()) == 2 * len(GAME_IDS)
+
+
+# -- alias management ------------------------------------------------------
+
+
+def test_resolve_game_uses_aliases_and_official_names(data_root) -> None:
+    service = make_service(data_root)
+    service.add_aliases("starrail", ["星铁", "SR"])
+
+    assert service.resolve_game("starrail") == "starrail"
+    assert service.resolve_game("崩坏：星穹铁道") == "starrail"
+    assert service.resolve_game("星铁") == "starrail"
+    assert service.resolve_game("sr") == "starrail"
+    assert service.resolve_game("") is None
+    with pytest.raises(ValueError, match=r"^unknown_game:nope$"):
+        service.resolve_game("nope")
+    assert service.aliases["星铁"] == "starrail"
+    assert service.aliases["sr"] == "starrail"
+
+
+def test_alias_crud_updates_cache(data_root) -> None:
+    service = make_service(data_root)
+    rows = service.add_aliases("genshin", ["提瓦特", "原"])
+    assert [row["alias"] for row in rows] == ["提瓦特", "原"]
+    assert service.resolve_game("提瓦特") == "genshin"
+
+    updated = service.update_alias(rows[0]["id"], "Teyvat")
+    assert updated is not None
+    assert updated["alias"] == "Teyvat"
+    assert service.resolve_game("teyvat") == "genshin"
+
+    with pytest.raises(ValueError, match=r"^alias_reserved:原神$"):
+        service.add_aliases("genshin", ["原神"])
+    assert service.delete_alias(rows[1]["id"]) is True
+    with pytest.raises(ValueError, match=r"^unknown_game:原$"):
+        service.resolve_game("原")
+    assert [row["alias"] for row in service.alias_rows()] == ["Teyvat"]
+
+
+# -- subscription management ----------------------------------------------
+
+
+def test_subscription_admin_via_db(data_root) -> None:
+    service = make_service(data_root)
+    umo = "qq_official:GroupMessage:10001"
+    rows = service.add_subscriptions(umo, ["genshin", "starrail"])
+    assert [row["game_id"] for row in rows] == ["genshin", "starrail"]
+
+    again = service.add_subscriptions(umo, ["genshin"])
+    assert again[0]["id"] == rows[0]["id"]
+
+    assert service.subscribed_games(umo) == ["genshin", "starrail"]
+    assert service.subscriptions_by_game() == {
+        "genshin": [umo],
+        "starrail": [umo],
+    }
+    assert service.reminders_dto()["subscriptions"]["count"] == 1
+
+    assert service.remove_subscription(rows[0]["id"]) is True
+    assert service.subscribed_games(umo) == ["starrail"]
+    assert service.clear_session(umo) == 1
+    assert service.subscriptions_by_game() == {}
+    assert service.reminders_dto()["subscriptions"]["count"] == 0
+    with pytest.raises(ValueError, match=r"^unknown_game:nope$"):
+        service.add_subscriptions(umo, ["nope"])
+
+
+def test_admin_bootstrap_shape(data_root) -> None:
+    service = make_service(data_root)
+    alias = service.add_aliases("starrail", ["星铁"])[0]
+    umo = "qq_official:GroupMessage:10001"
+    subscription = service.add_subscriptions(umo, ["starrail"])[0]
+
+    payload = service.admin_bootstrap()
+    assert set(payload) == {
+        "schema_version",
+        "sessions",
+        "aliases",
+        "games",
+        "features",
+        "settings",
+    }
+    assert payload["schema_version"] == 1
+    assert payload["features"] == {"reminder_test": False}
+    assert payload["sessions"] == [
+        {
+            "umo": umo,
+            "rules": [
+                {
+                    "id": subscription["id"],
+                    "game_id": "starrail",
+                    "game_name": "崩坏：星穹铁道",
+                    "created_at": subscription["created_at"],
+                },
+            ],
+        },
+    ]
+    assert payload["aliases"] == [
+        {
+            "id": alias["id"],
+            "game_id": "starrail",
+            "alias": "星铁",
+            "created_at": alias["created_at"],
+        },
+    ]
+    assert len(payload["games"]) == 6
+    assert set(payload["games"][0]) == {
+        "game_id",
+        "name",
+        "source_count",
+        "enabled_source_count",
+    }
+    assert payload["settings"] == service.settings_dto()
+    assert service.admin_dto() == payload
+
+
+def test_reminder_tick_uses_db_subscriptions(data_root) -> None:
+    activity = make_activity(end=NOW + 86400)
+    service = make_service(data_root, snapshots={"starrail": snapshot([activity])})
+    umo = "qq_official:GroupMessage:10001"
+    service.add_subscriptions(umo, ["starrail"])
+    sent: list[tuple[str, str]] = []
+
+    async def fake_send(target: str, text: str) -> bool:
+        sent.append((target, text))
+        return True
+
+    service._send_message = fake_send  # type: ignore[assignment]
+    stats = asyncio.run(service.run_reminder_tick())
+    assert stats["sent"] == 1
+    assert [target for target, _text in sent] == [umo]
+    assert "活动" in sent[0][1]
+
+
+# -- settings DTO and section saving --------------------------------------
+
+
+def test_settings_dto_exposes_games_and_source_metadata(data_root) -> None:
+    service = make_service(data_root)
+    dto = service.settings_dto()
+    assert dto["schema_version"] == 1
+    assert dto["version"] == 1
+    assert len(dto["sources"]) == 6
+    assert all(entry["game"] in GAME_IDS for entry in dto["sources"])
+    assert dto["reminder"]["remind_days_before"] == "3,1"
+    assert dto["output"] == {"per_game_messages": False}
+    assert [row["game_id"] for row in dto["games"]] == list(GAME_IDS)
+    assert all(row["source_count"] == 1 for row in dto["games"])
+    assert all(row["enabled_source_count"] == 1 for row in dto["games"])
+
+
+def test_per_game_messages_from_settings(data_root) -> None:
+    service = make_service(data_root)
+    assert service.per_game_messages is False
+    assert service.overview_dto()["per_game_messages"] is False
+
+
+def test_save_settings_section_reminder_and_output(data_root) -> None:
+    service = make_service(data_root)
+
+    async def scenario():
+        reminder_dto = await service.save_settings_section(
+            "reminder",
+            {
+                "enabled": False,
+                "remind_days_before": "bad",
+                "remind_time": "25:99",
+                "max_grace_hours": 9999,
+                "max_sends_per_tick": 0,
+            },
+        )
+        output_dto = await service.save_settings_section(
+            "output",
+            {"per_game_messages": True},
+        )
+        return reminder_dto, output_dto
+
+    reminder_dto, output_dto = asyncio.run(scenario())
+    assert reminder_dto["reminder"] == {
+        "enabled": False,
+        "remind_days_before": "3,1",
+        "remind_time": "10:00",
+        "max_grace_hours": 168,
+        "max_sends_per_tick": 1,
+    }
+    assert service.config["remind_enabled"] is False
+    assert service.config["remind_days"] == [1, 3]
+    assert service.config["remind_time"] == "10:00"
+    assert service.config["max_grace_hours"] == 168
+    assert service.config["max_sends_per_tick"] == 1
+    assert output_dto["output"] == {"per_game_messages": True}
+    assert service.per_game_messages is True
+    assert service.overview_dto()["per_game_messages"] is True
+
+    stored = service.store.load_state("settings", {})
+    assert stored["reminder"]["remind_days_before"] == "3,1"
+    assert stored["output"]["per_game_messages"] is True
+
+
+def test_save_settings_section_rejects_invalid_values(data_root) -> None:
+    service = make_service(data_root)
+
+    async def scenario() -> None:
+        with pytest.raises(ValueError, match=r"^settings_section_invalid:nope$"):
+            await service.save_settings_section("nope", {})
+        with pytest.raises(ValueError, match=r"^settings_invalid:reminder$"):
+            await service.save_settings_section("reminder", ["bad"])
+        with pytest.raises(ValueError, match=r"^source_invalid:not_list$"):
+            await service.save_settings_section("sources", {"game": "genshin"})
+        with pytest.raises(ValueError, match=r"^source_invalid:"):
+            await service.save_settings_section("sources", [{"adapter": "nope"}])
+        with pytest.raises(ValueError, match=r"^source_invalid:"):
+            await service.save_settings_section(
+                "sources",
+                [
+                    {
+                        "adapter": "generic_json",
+                        "source_id": "custom",
+                        "game_name": "测试",
+                        "url": "http://example.com/a.json",
+                    },
+                ],
+            )
+
+    asyncio.run(scenario())
+    assert len(service.sources) == 6
+    assert len(service.settings["sources"]) == 6
+
+
+def test_save_settings_section_sources_rebuilds_and_keeps_snapshots(data_root) -> None:
+    service = make_service(data_root)
+    service.store.save_snapshot("starrail", snapshot([make_activity()]))
+    calls: list[str | None] = []
+
+    async def fake_manual_sync(game=None):
+        calls.append(game)
+        return (True, 0)
+
+    service.start_manual_sync = fake_manual_sync  # type: ignore[assignment]
+
+    async def scenario():
+        return await service.save_settings_section(
+            "sources",
+            [{"game": "genshin"}],
+        )
+
+    dto = asyncio.run(scenario())
+    assert calls == [None]
+    assert {source.game_id for source in service.sources} == {"genshin"}
+    assert service.known_games() == {"genshin"}
+    assert [row["game_id"] for row in dto["games"]] == ["genshin"]
+    assert [row["game_id"] for row in service.games_dto()] == ["genshin"]
+    assert "starrail" not in service.snapshots
+    assert (service.store.snapshots_dir / "starrail.json").exists()
+    assert service.store.load_state("settings", {})["sources"] == [
+        {"game": "genshin"},
+    ]
+
+
+def test_save_settings_section_sources_empty_restores_presets(data_root) -> None:
+    service = make_service(data_root)
+    calls: list[str | None] = []
+
+    async def fake_manual_sync(game=None):
+        calls.append(game)
+        return (True, 0)
+
+    service.start_manual_sync = fake_manual_sync  # type: ignore[assignment]
+    dto = asyncio.run(service.save_settings_section("sources", []))
+    assert len(dto["sources"]) == 6
+    assert len(service.sources) == 6
+    assert calls == [None]
+
+
+def test_save_settings_section_sources_disabled_skips_manual_sync(data_root) -> None:
+    service = make_service(data_root)
+    calls: list[str | None] = []
+
+    async def fake_manual_sync(game=None):
+        calls.append(game)
+        return (True, 0)
+
+    service.start_manual_sync = fake_manual_sync  # type: ignore[assignment]
+    dto = asyncio.run(
+        service.save_settings_section(
+            "sources",
+            [{"game": "genshin", "enabled": False}],
+        ),
+    )
+    assert calls == []
+    assert len(dto["sources"]) == 1
+    assert [source.enabled for source in service.sources] == [False]
+
+
+def test_known_games_ignores_stale_snapshots(data_root) -> None:
+    service = make_service(
+        data_root,
+        snapshots={
+            "removed_game": snapshot([], game_id="removed_game"),
+        },
+    )
+    assert service.known_games() == {source.game_id for source in service.sources}
+    assert "removed_game" not in service.known_games()
+    assert "removed_game" not in {row["game_id"] for row in service.games_dto()}
