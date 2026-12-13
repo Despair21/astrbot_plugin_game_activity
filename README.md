@@ -1,8 +1,8 @@
 # astrbot_plugin_game_activity
 
-游戏活动日历插件：按游戏持久化活动快照，同步 6 个内置源或自定义 JSON 源，跨源合并去重，提供 `/活动` 指令、Dashboard 视图与活动结束前提醒。当前开发版本 **0.2.0**。
+游戏活动日历插件：按游戏持久化活动快照，同步 6 个内置源或自定义 JSON 源，跨源合并去重，提供 `/活动` 指令、Dashboard 视图与活动结束前提醒。当前版本 **0.2.1**。
 
-- 已验证的 AstrBot 稳定版：**4.29.4**（`astrbot_version: ">=4.29.4,<4.30"`）。其他版本未验证，不宣称兼容。
+- 已验证的 AstrBot 稳定版：**4.29.4** 与 **4.30.4**（`astrbot_version: ">=4.29.4,<4.31"`）。其他版本未验证，不宣称兼容。
 - 零第三方运行时依赖：仅使用标准库与 AstrBot 自带 `aiohttp`，因此**没有** `requirements.txt`。
 
 ## 功能
@@ -103,7 +103,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 
 ## 兼容性与已知限制
 
-- 仅在 AstrBot **4.29.4** 稳定版上开发与验证；`astrbot_version` 只声明 `>=4.29.4,<4.30`。
+- 已在 AstrBot **4.29.4** 与 **4.30.4** 稳定版上验证；`astrbot_version` 声明 `>=4.29.4,<4.31`，覆盖 4.29.4–4.30.x，4.30.4 安装不再被判为不兼容。
 - `qq_official` / `qq_official_webhook` 的真实群投递未在本仓库实机验证：测试只覆盖插件侧调用与状态机；冷群可能被 AstrBot 核心静默跳过，`sent` 不是平台投递回执（见〈提醒投递与 QQ 官方机器人〉）。
 - Windows 若缺少 IANA 时区数据库（`tzdata` 未安装），`Asia/Shanghai` 系列回退为固定 `+08:00`；其他时区会使对应源禁用并记录 `unknown_timezone`。
 - 默认配置 `admins_id: ["astrbot"]` 使 WebChat 的 Dashboard 用户成为管理员，因此 `/活动同步` 的**管理员正向路径**已在实机验证；非管理员拒绝路径未单独实测（权限过滤器已按 `PermissionType.ADMIN` 注册）。
