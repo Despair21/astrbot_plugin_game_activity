@@ -4,6 +4,14 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-13
+
+### Fixed
+
+- Widened the AstrBot upper bound from `<4.30` to `<4.31`; AstrBot 4.30.4 no
+  longer rejects the plugin as incompatible, and AstrBot 4.29.4 remains
+  supported.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

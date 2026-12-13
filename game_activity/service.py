@@ -28,7 +28,7 @@ from .models import (
 from .reminders import ReminderEngine, parse_remind_days, parse_remind_time
 from .store import Store
 
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.2.1"
 SYNC_INTERVAL_MIN = 5
 SYNC_INTERVAL_MAX = 1440
 SEND_LIMIT_MAX = 20
@@ -232,7 +232,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         "allow_insecure_http": _as_bool(advanced.get("allow_insecure_http"), False),
         "http_user_agent": _as_text(
             advanced.get("http_user_agent"),
-            "Mozilla/5.0 (compatible; astrbot-plugin-game-activity/0.2.0)",
+            "Mozilla/5.0 (compatible; astrbot-plugin-game-activity/0.2.1)",
         ),
     }
 
